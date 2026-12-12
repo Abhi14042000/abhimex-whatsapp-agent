@@ -1,0 +1,30 @@
+{
+  "name": "abhimex-whatsapp-agent",
+  "version": "1.0.0",
+  "description": "Production-ready WhatsApp AI Sales & Operations Agent for Abhimex Multiservices (Dhayari, Pune)",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "generate-qr": "node scripts/generate-qr.js"
+  },
+  "keywords": [
+    "whatsapp",
+    "baileys",
+    "gemini",
+    "e-seva",
+    "abhimex",
+    "crm"
+  ],
+  "author": "Abhimex Multiservices",
+  "license": "MIT",
+  "dependencies": {
+    "@google/genai": "^3.9.0",
+    "@whiskeysockets/baileys": "^7.2.1",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

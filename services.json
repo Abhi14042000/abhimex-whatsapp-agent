@@ -1,0 +1,166 @@
+{
+  "business": {
+    "name": "Abhimex Multiservices",
+    "name_mr": "अभिमेक्स मल्टीसर्व्हिसेस",
+    "location": "Dhayari, Pune",
+    "location_mr": "धायरी, पुणे"
+  },
+  "services": [
+    {
+      "id": "income_certificate",
+      "name": "Income Certificate",
+      "name_mr": "उत्पन्नाचा दाखला (Income Certificate)",
+      "fee": 200,
+      "processing_time": "5-7 working days",
+      "aliases": ["income", "utpann", "utpanna", "उत्पन्न", "उत्पन्नाचा दाखला", "तहसीलदार दाखला"],
+      "required_docs": [
+        {
+          "key": "aadhaar_card",
+          "label": "Aadhaar Card",
+          "label_mr": "आधार कार्ड",
+          "hints": ["Aadhaar card", "UIDAI", "आधार कार्ड"]
+        },
+        {
+          "key": "address_proof",
+          "label": "Ration Card or Electricity Bill",
+          "label_mr": "रेशन कार्ड किंवा लाईट बिल",
+          "hints": ["Ration card", "MSEDCL electricity bill", "Light bill", "रेशन कार्ड", "लाईट बिल"]
+        },
+        {
+          "key": "income_proof",
+          "label": "Salary Slip / Form 16 / Talathi Income Report",
+          "label_mr": "पगार स्लिप / फॉर्म १६ / तलाठी उत्पन्न अहवाल",
+          "hints": ["Salary slip", "Form 16", "ITR", "Talathi report", "Income declaration"]
+        }
+      ]
+    },
+    {
+      "id": "domicile_certificate",
+      "name": "Domicile Certificate",
+      "name_mr": "रहिवासी / अधिवास दाखला (Domicile Certificate)",
+      "fee": 300,
+      "processing_time": "7-10 working days",
+      "aliases": ["domicile", "rahivasi", "adhivas", "रहिवासी", "अधिवास", "नागरिकत्व"],
+      "required_docs": [
+        {
+          "key": "aadhaar_card",
+          "label": "Aadhaar Card",
+          "label_mr": "आधार कार्ड",
+          "hints": ["Aadhaar card", "UIDAI"]
+        },
+        {
+          "key": "birth_or_lc",
+          "label": "Birth Certificate or School Leaving Certificate (LC)",
+          "label_mr": "जन्म दाखला किंवा शाळा सोडल्याचा दाखला (LC)",
+          "hints": ["Birth certificate", "School leaving certificate", "Bonafide", "TC", "LC"]
+        },
+        {
+          "key": "address_proof",
+          "label": "Ration Card or Electricity Bill",
+          "label_mr": "रेशन कार्ड किंवा लाईट बिल",
+          "hints": ["Ration card", "Electricity bill", "Light bill"]
+        }
+      ]
+    },
+    {
+      "id": "new_pan_card",
+      "name": "New PAN Card",
+      "name_mr": "नवीन पॅन कार्ड (New PAN Card)",
+      "fee": 250,
+      "processing_time": "7-12 working days (e-PAN in 3-4 days)",
+      "aliases": ["pan", "pan card", "new pan", "पॅन", "पॅन कार्ड", "नवीन पॅन"],
+      "required_docs": [
+        {
+          "key": "aadhaar_card",
+          "label": "Aadhaar Card",
+          "label_mr": "आधार कार्ड",
+          "hints": ["Aadhaar card", "UIDAI"]
+        },
+        {
+          "key": "passport_photo",
+          "label": "Passport Size Photograph",
+          "label_mr": "पासपोर्ट साईझ फोटो",
+          "hints": ["Passport photo", "Portrait photograph", "Face photo"]
+        }
+      ]
+    },
+    {
+      "id": "aadhaar_update",
+      "name": "Aadhaar Update",
+      "name_mr": "आधार कार्ड अपडेट (Aadhaar Update)",
+      "fee": 100,
+      "processing_time": "3-7 working days",
+      "aliases": ["aadhaar", "aadhar", "aadhaar update", "address change", "आधार", "आधार अपडेट"],
+      "required_docs": [
+        {
+          "key": "aadhaar_card",
+          "label": "Existing Aadhaar Card",
+          "label_mr": "सध्याचे आधार कार्ड",
+          "hints": ["Aadhaar card", "UIDAI"]
+        },
+        {
+          "key": "supporting_proof",
+          "label": "Supporting Address/ID Proof (Light Bill / Bank Passbook / Voter ID / Rent Agreement)",
+          "label_mr": "पत्त्याचा किंवा ओळखीचा पुरावा (लाईट बिल / बँक पासबुक / मतदान कार्ड / भाडे करार)",
+          "hints": ["Electricity bill", "Bank passbook", "Voter ID", "PAN card", "Rent agreement", "Passport", "Gazette"]
+        }
+      ]
+    },
+    {
+      "id": "driving_licence",
+      "name": "Driving Licence",
+      "name_mr": "ड्रायव्हिंग लायसन्स (Driving Licence)",
+      "fee": 1500,
+      "processing_time": "15-30 working days (RTO slot dependent)",
+      "aliases": ["dl", "driving", "licence", "license", "learning licence", "rto", "लायसन्स", "ड्रायव्हिंग"],
+      "required_docs": [
+        {
+          "key": "aadhaar_card",
+          "label": "Aadhaar Card",
+          "label_mr": "आधार कार्ड",
+          "hints": ["Aadhaar card", "UIDAI"]
+        },
+        {
+          "key": "age_id_proof",
+          "label": "PAN Card or School Leaving / Birth Certificate",
+          "label_mr": "पॅन कार्ड किंवा शाळा सोडल्याचा / जन्म दाखला",
+          "hints": ["PAN card", "Birth certificate", "School leaving certificate", "10th marksheet"]
+        },
+        {
+          "key": "passport_photo",
+          "label": "Passport Size Photograph",
+          "label_mr": "पासपोर्ट साईझ फोटो",
+          "hints": ["Passport photo", "Portrait photograph"]
+        }
+      ]
+    },
+    {
+      "id": "rent_agreement",
+      "name": "Rent Agreement",
+      "name_mr": "नोंदणीकृत भाडे करार (Rent Agreement)",
+      "fee": 1200,
+      "processing_time": "1-2 working days",
+      "aliases": ["rent", "agreement", "bhade karar", "leave and license", "भाडे करार", "रेंट अ‍ॅग्रीमेंट"],
+      "required_docs": [
+        {
+          "key": "owner_aadhaar",
+          "label": "Property Owner Aadhaar Card",
+          "label_mr": "घरमालकाचे आधार कार्ड",
+          "hints": ["Owner Aadhaar card", "Landlord Aadhaar", "Aadhaar card"]
+        },
+        {
+          "key": "tenant_aadhaar",
+          "label": "Tenant Aadhaar Card",
+          "label_mr": "भाडेकरूचे आधार कार्ड",
+          "hints": ["Tenant Aadhaar card", "Aadhaar card"]
+        },
+        {
+          "key": "property_proof",
+          "label": "Property Electricity Bill or Index II",
+          "label_mr": "घराचे लाईट बिल किंवा इंडेक्स २ (Index II)",
+          "hints": ["Electricity bill", "Light bill", "Index II", "Property tax receipt"]
+        }
+      ]
+    }
+  ]
+}
