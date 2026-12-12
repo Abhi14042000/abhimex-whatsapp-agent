@@ -3,6 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const DB_PATH = path.resolve(process.env.DB_PATH || './abhimex_agent.db');
+const SERVICES_SEED_PATH = path.resolve('./services.json');
 
 let dbInstance = null;
 
@@ -25,6 +26,98 @@ function nowIso() {
   return new Date().toISOString();
 }
 
+function slugifyKey(str, fallback = 'item') {
+  const cleaned = String(str || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
+/**
+ * Normalizes required documents from JSON objects, string arrays, or newline/comma text
+ * into consistent `{ key, label, label_mr, hints }` items.
+ */
+export function normalizeRequiredDocs(input) {
+  let rawItems = input;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      rawItems = safeJsonParse(trimmed, []);
+    } else {
+      rawItems = trimmed
+        .split(/\r?\n|,/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+  if (!Array.isArray(rawItems)) return [];
+
+  const usedKeys = new Set();
+  return rawItems
+    .map((item, idx) => {
+      if (typeof item === 'string') {
+        const label = item.trim();
+        if (!label) return null;
+        let key = slugifyKey(label, `doc_${idx + 1}`);
+        while (usedKeys.has(key)) key = `${key}_${idx + 1}`;
+        usedKeys.add(key);
+        return { key, label, label_mr: label, hints: [label] };
+      }
+      if (item && typeof item === 'object') {
+        const label = String(item.label || item.name || item.key || '').trim();
+        if (!label) return null;
+        let key = slugifyKey(item.key || label, `doc_${idx + 1}`);
+        while (usedKeys.has(key)) key = `${key}_${idx + 1}`;
+        usedKeys.add(key);
+        return {
+          key,
+          label,
+          label_mr: String(item.label_mr || label).trim(),
+          hints: Array.isArray(item.hints) && item.hints.length ? item.hints : [label]
+        };
+      }
+      return null;
+    })
+    .filter(Boolean);
+}
+
+/**
+ * Seeds `services` table from `services.json` if empty.
+ */
+function seedServicesIfEmpty(db) {
+  const count = Number(db.prepare('SELECT COUNT(*) AS count FROM services').get().count);
+  if (count > 0 || !fs.existsSync(SERVICES_SEED_PATH)) return;
+
+  const raw = fs.readFileSync(SERVICES_SEED_PATH, 'utf8');
+  const parsed = safeJsonParse(raw, { services: [] });
+  const list = Array.isArray(parsed.services) ? parsed.services : [];
+  const ts = nowIso();
+
+  const insertStmt = db.prepare(`
+    INSERT INTO services (
+      service_key, name, name_mr, fee, duration, required_docs_json, notes, is_active, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+  `);
+
+  for (const s of list) {
+    const docs = normalizeRequiredDocs(s.required_docs || []);
+    insertStmt.run(
+      slugifyKey(s.id || s.name),
+      s.name,
+      s.name_mr || s.name,
+      Number(s.fee || 0),
+      s.processing_time || s.duration || '7-10 working days',
+      JSON.stringify(docs),
+      s.notes || '',
+      ts,
+      ts
+    );
+  }
+}
+
 /**
  * Initializes SQLite connection using Node.js built-in `node:sqlite` (zero native builds).
  * Schema uses standard SQL types so migrating to MySQL later is straightforward.
@@ -37,6 +130,22 @@ export function initDb() {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
 
   db.exec(`
+    CREATE TABLE IF NOT EXISTS services (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      service_key TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      name_mr TEXT,
+      fee INTEGER NOT NULL DEFAULT 0,
+      duration TEXT NOT NULL DEFAULT '7-10 working days',
+      required_docs_json TEXT NOT NULL DEFAULT '[]',
+      notes TEXT DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_services_key ON services(service_key);
+
     CREATE TABLE IF NOT EXISTS customer_sessions (
       phone TEXT PRIMARY KEY,
       customer_name TEXT,
@@ -45,9 +154,13 @@ export function initDb() {
       service_id TEXT,
       service_name TEXT,
       service_fee INTEGER NOT NULL DEFAULT 0,
+      base_fee INTEGER NOT NULL DEFAULT 0,
+      extra_fee INTEGER NOT NULL DEFAULT 0,
+      extra_reason TEXT,
       required_docs_json TEXT NOT NULL DEFAULT '[]',
       collected_docs_json TEXT NOT NULL DEFAULT '[]',
       extracted_data_json TEXT NOT NULL DEFAULT '{}',
+      awaiting_staff_lookup INTEGER NOT NULL DEFAULT 0,
       last_message TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -86,7 +199,9 @@ export function initDb() {
       extracted_json TEXT NOT NULL,
       docs_folder_path TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'Paid - Ready for Form',
-      created_at TEXT NOT NULL
+      remarks TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_crm_orders_phone ON crm_orders(phone);
@@ -104,6 +219,33 @@ export function initDb() {
     CREATE INDEX IF NOT EXISTS idx_message_logs_phone ON message_logs(phone);
   `);
 
+  // Safe schema migration for existing DBs created before base_fee/extra_fee
+  const sessionCols = db.prepare('PRAGMA table_info(customer_sessions)').all().map((c) => c.name);
+  if (!sessionCols.includes('base_fee')) {
+    db.exec('ALTER TABLE customer_sessions ADD COLUMN base_fee INTEGER NOT NULL DEFAULT 0');
+    db.exec('UPDATE customer_sessions SET base_fee = service_fee WHERE base_fee = 0 AND service_fee > 0');
+  }
+  if (!sessionCols.includes('extra_fee')) {
+    db.exec('ALTER TABLE customer_sessions ADD COLUMN extra_fee INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!sessionCols.includes('extra_reason')) {
+    db.exec('ALTER TABLE customer_sessions ADD COLUMN extra_reason TEXT');
+  }
+  if (!sessionCols.includes('awaiting_staff_lookup')) {
+    db.exec('ALTER TABLE customer_sessions ADD COLUMN awaiting_staff_lookup INTEGER NOT NULL DEFAULT 0');
+  }
+
+  // Safe schema migration for crm_orders (remarks & updated_at)
+  const orderCols = db.prepare('PRAGMA table_info(crm_orders)').all().map((c) => c.name);
+  if (!orderCols.includes('remarks')) {
+    db.exec("ALTER TABLE crm_orders ADD COLUMN remarks TEXT DEFAULT ''");
+  }
+  if (!orderCols.includes('updated_at')) {
+    db.exec('ALTER TABLE crm_orders ADD COLUMN updated_at TEXT');
+  }
+
+  seedServicesIfEmpty(db);
+
   dbInstance = db;
   return dbInstance;
 }
@@ -112,8 +254,142 @@ function getDb() {
   return dbInstance || initDb();
 }
 
+function hydrateService(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    service_key: row.service_key,
+    name: row.name,
+    name_mr: row.name_mr || row.name,
+    fee: Number(row.fee || 0),
+    duration: row.duration || '7-10 working days',
+    required_docs: safeJsonParse(row.required_docs_json, []),
+    notes: row.notes || '',
+    is_active: Boolean(row.is_active),
+    created_at: row.created_at,
+    updated_at: row.updated_at
+  };
+}
+
+/**
+ * Returns services from SQLite (all or active-only).
+ */
+export function getServices({ includeInactive = false } = {}) {
+  const db = getDb();
+  const sql = includeInactive
+    ? 'SELECT * FROM services ORDER BY id ASC'
+    : 'SELECT * FROM services WHERE is_active = 1 ORDER BY id ASC';
+  return db.prepare(sql).all().map(hydrateService);
+}
+
+/**
+ * Finds a service by `service_key` or numeric `id`.
+ */
+export function getServiceByKey(idOrKey, { includeInactive = false } = {}) {
+  if (idOrKey === null || idOrKey === undefined || idOrKey === '') return null;
+  const db = getDb();
+  const activeClause = includeInactive ? '' : ' AND is_active = 1';
+  const asNum = Number(idOrKey);
+  const row = Number.isInteger(asNum) && String(idOrKey).trim() === String(asNum)
+    ? db.prepare(`SELECT * FROM services WHERE id = ?${activeClause}`).get(asNum)
+    : db.prepare(`SELECT * FROM services WHERE service_key = ?${activeClause}`).get(String(idOrKey));
+  return hydrateService(row);
+}
+
+/**
+ * Creates a new service in SQLite.
+ */
+export function createService({ service_key, name, name_mr, fee, duration, required_docs, notes = '', is_active = true }) {
+  const db = getDb();
+  const cleanName = String(name || '').trim();
+  if (!cleanName) throw new Error('Service name is required');
+
+  const key = slugifyKey(service_key || cleanName);
+  const existing = db.prepare('SELECT id FROM services WHERE service_key = ?').get(key);
+  if (existing) {
+    throw new Error(`Service key "${key}" already exists`);
+  }
+
+  const docs = normalizeRequiredDocs(required_docs);
+  const ts = nowIso();
+  const info = db.prepare(`
+    INSERT INTO services (
+      service_key, name, name_mr, fee, duration, required_docs_json, notes, is_active, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    key,
+    cleanName,
+    String(name_mr || cleanName).trim(),
+    Math.max(0, Number(fee || 0)),
+    String(duration || '7-10 working days').trim(),
+    JSON.stringify(docs),
+    String(notes || '').trim(),
+    is_active ? 1 : 0,
+    ts,
+    ts
+  );
+
+  return getServiceByKey(Number(info.lastInsertRowid), { includeInactive: true });
+}
+
+/**
+ * Updates an existing service by numeric ID or `service_key`.
+ */
+export function updateService(idOrKey, patch = {}) {
+  const db = getDb();
+  const current = getServiceByKey(idOrKey, { includeInactive: true });
+  if (!current) return null;
+
+  const name = patch.name !== undefined ? String(patch.name).trim() : current.name;
+  const name_mr = patch.name_mr !== undefined ? String(patch.name_mr).trim() : current.name_mr;
+  const fee = patch.fee !== undefined ? Math.max(0, Number(patch.fee)) : current.fee;
+  const duration = patch.duration !== undefined ? String(patch.duration).trim() : current.duration;
+  const notes = patch.notes !== undefined ? String(patch.notes).trim() : current.notes;
+  const is_active = patch.is_active !== undefined ? (patch.is_active ? 1 : 0) : (current.is_active ? 1 : 0);
+  const required_docs = patch.required_docs !== undefined
+    ? normalizeRequiredDocs(patch.required_docs)
+    : current.required_docs;
+
+  db.prepare(`
+    UPDATE services
+    SET name = ?,
+        name_mr = ?,
+        fee = ?,
+        duration = ?,
+        required_docs_json = ?,
+        notes = ?,
+        is_active = ?,
+        updated_at = ?
+    WHERE id = ?
+  `).run(
+    name,
+    name_mr || name,
+    fee,
+    duration || '7-10 working days',
+    JSON.stringify(required_docs),
+    notes,
+    is_active,
+    nowIso(),
+    current.id
+  );
+
+  return getServiceByKey(current.id, { includeInactive: true });
+}
+
+/**
+ * Toggles active/inactive status of a service.
+ */
+export function toggleServiceActive(idOrKey) {
+  const current = getServiceByKey(idOrKey, { includeInactive: true });
+  if (!current) return null;
+  return updateService(current.id, { is_active: !current.is_active });
+}
+
 function hydrateSession(row) {
   if (!row) return null;
+  const baseFee = Number(row.base_fee ?? row.service_fee ?? 0);
+  const extraFee = Number(row.extra_fee ?? 0);
+  const serviceFee = Number(row.service_fee ?? (baseFee + extraFee));
   return {
     phone: row.phone,
     customer_name: row.customer_name || null,
@@ -121,10 +397,14 @@ function hydrateSession(row) {
     state: row.state || 'IDLE',
     service_id: row.service_id || null,
     service_name: row.service_name || null,
-    service_fee: row.service_fee || 0,
+    base_fee: baseFee,
+    extra_fee: extraFee,
+    extra_reason: row.extra_reason || null,
+    service_fee: serviceFee,
     required_docs: safeJsonParse(row.required_docs_json, []),
     collected_docs: safeJsonParse(row.collected_docs_json, []),
     extracted_data: safeJsonParse(row.extracted_data_json, {}),
+    awaiting_staff_lookup: Boolean(row.awaiting_staff_lookup),
     last_message: row.last_message || null,
     created_at: row.created_at,
     updated_at: row.updated_at
@@ -150,20 +430,42 @@ export function getOrCreateSession(phone, defaultName = null) {
   db.prepare(`
     INSERT INTO customer_sessions (
       phone, customer_name, preferred_lang, state, service_id, service_name,
-      service_fee, required_docs_json, collected_docs_json, extracted_data_json,
-      last_message, created_at, updated_at
-    ) VALUES (?, ?, 'mr', 'IDLE', NULL, NULL, 0, '[]', '[]', '{}', NULL, ?, ?)
+      service_fee, base_fee, extra_fee, extra_reason,
+      required_docs_json, collected_docs_json, extracted_data_json,
+      awaiting_staff_lookup, last_message, created_at, updated_at
+    ) VALUES (?, ?, 'mr', 'IDLE', NULL, NULL, 0, 0, 0, NULL, '[]', '[]', '{}', 0, NULL, ?, ?)
   `).run(phone, defaultName, ts, ts);
 
   return hydrateSession(db.prepare('SELECT * FROM customer_sessions WHERE phone = ?').get(phone));
 }
 
 /**
- * Partially updates a customer session.
+ * Partially updates a customer session, keeping `service_fee = base_fee + extra_fee` in sync.
  */
 export function updateSession(phone, patch = {}) {
   const db = getDb();
-  getOrCreateSession(phone);
+  const current = getOrCreateSession(phone);
+
+  const normalizedPatch = { ...patch };
+  const hasBaseOrExtra =
+    Object.prototype.hasOwnProperty.call(normalizedPatch, 'base_fee') ||
+    Object.prototype.hasOwnProperty.call(normalizedPatch, 'extra_fee');
+
+  if (hasBaseOrExtra && !Object.prototype.hasOwnProperty.call(normalizedPatch, 'service_fee')) {
+    const nextBase = Object.prototype.hasOwnProperty.call(normalizedPatch, 'base_fee')
+      ? Number(normalizedPatch.base_fee || 0)
+      : Number(current.base_fee || 0);
+    const nextExtra = Object.prototype.hasOwnProperty.call(normalizedPatch, 'extra_fee')
+      ? Number(normalizedPatch.extra_fee || 0)
+      : Number(current.extra_fee || 0);
+    normalizedPatch.service_fee = nextBase + nextExtra;
+  } else if (
+    Object.prototype.hasOwnProperty.call(normalizedPatch, 'service_fee') &&
+    !hasBaseOrExtra
+  ) {
+    normalizedPatch.base_fee = Number(normalizedPatch.service_fee || 0);
+    normalizedPatch.extra_fee = 0;
+  }
 
   const fields = [];
   const values = [];
@@ -175,27 +477,34 @@ export function updateSession(phone, patch = {}) {
     service_id: 'service_id',
     service_name: 'service_name',
     service_fee: 'service_fee',
+    base_fee: 'base_fee',
+    extra_fee: 'extra_fee',
+    extra_reason: 'extra_reason',
     last_message: 'last_message'
   };
 
   for (const [key, col] of Object.entries(scalarMap)) {
-    if (Object.prototype.hasOwnProperty.call(patch, key)) {
+    if (Object.prototype.hasOwnProperty.call(normalizedPatch, key)) {
       fields.push(`${col} = ?`);
-      values.push(patch[key]);
+      values.push(normalizedPatch[key]);
     }
   }
 
-  if (Object.prototype.hasOwnProperty.call(patch, 'required_docs')) {
+  if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'required_docs')) {
     fields.push('required_docs_json = ?');
-    values.push(JSON.stringify(patch.required_docs || []));
+    values.push(JSON.stringify(normalizedPatch.required_docs || []));
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'collected_docs')) {
+  if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'collected_docs')) {
     fields.push('collected_docs_json = ?');
-    values.push(JSON.stringify(patch.collected_docs || []));
+    values.push(JSON.stringify(normalizedPatch.collected_docs || []));
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'extracted_data')) {
+  if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'extracted_data')) {
     fields.push('extracted_data_json = ?');
-    values.push(JSON.stringify(patch.extracted_data || {}));
+    values.push(JSON.stringify(normalizedPatch.extracted_data || {}));
+  }
+  if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'awaiting_staff_lookup')) {
+    fields.push('awaiting_staff_lookup = ?');
+    values.push(normalizedPatch.awaiting_staff_lookup ? 1 : 0);
   }
 
   fields.push('updated_at = ?');
@@ -219,9 +528,13 @@ export function resetSession(phone) {
         service_id = NULL,
         service_name = NULL,
         service_fee = 0,
+        base_fee = 0,
+        extra_fee = 0,
+        extra_reason = NULL,
         required_docs_json = '[]',
         collected_docs_json = '[]',
         extracted_data_json = '{}',
+        awaiting_staff_lookup = 0,
         updated_at = ?
     WHERE phone = ?
   `).run(ts, phone);
@@ -308,6 +621,10 @@ export function createCrmOrder({
   service_id,
   service_name,
   amount,
+  base_fee,
+  extra_fee,
+  extra_reason,
+  paid_amount,
   utr_number,
   payment_app,
   extracted_data,
@@ -319,6 +636,11 @@ export function createCrmOrder({
   const datePart = ts.slice(0, 10).replace(/-/g, '');
   const randomSuffix = Math.floor(1000 + Math.random() * 9000);
   const orderId = `ABX-${datePart}-${randomSuffix}`;
+
+  const resolvedBaseFee = Number(base_fee ?? amount ?? 0);
+  const resolvedExtraFee = Number(extra_fee ?? 0);
+  const totalFee = resolvedBaseFee + resolvedExtraFee || Number(amount || 0);
+  const verifiedPaid = Number(paid_amount ?? amount ?? totalFee);
 
   db.exec('BEGIN IMMEDIATE');
   let order;
@@ -335,19 +657,20 @@ export function createCrmOrder({
       INSERT INTO crm_orders (
         order_id, customer_name, phone, service_id, service_name,
         amount, utr_number, payment_app, extracted_json, docs_folder_path,
-        status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Paid - Ready for Form', ?)
+        status, remarks, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Paid - Ready for Form', '', ?, ?)
     `).run(
       orderId,
-      customer_name || 'Customer',
+      customer_name || 'WhatsApp Customer',
       phone,
       service_id,
       service_name,
-      Number(amount),
+      verifiedPaid,
       normalizedUtr,
       payment_app || 'UPI',
       JSON.stringify(extracted_data || {}),
       docs_folder_path,
+      ts,
       ts
     );
 
@@ -363,6 +686,9 @@ export function createCrmOrder({
           service_id = NULL,
           service_name = NULL,
           service_fee = 0,
+          base_fee = 0,
+          extra_fee = 0,
+          extra_reason = NULL,
           required_docs_json = '[]',
           collected_docs_json = '[]',
           extracted_data_json = '{}',
@@ -381,19 +707,599 @@ export function createCrmOrder({
     throw err;
   }
 
+  // Two-way sync to main Abhimex CRM SQLite DB if configured and present on disk
+  const mainSync = syncOrderToMainCrm({
+    orderId,
+    customer_name,
+    phone,
+    service_name,
+    base_fee: resolvedBaseFee,
+    extra_fee: resolvedExtraFee,
+    extra_reason,
+    total_fee: totalFee,
+    paid_amount: verifiedPaid,
+    utr_number: normalizedUtr,
+    ts
+  });
+
   return {
     ...order,
+    remarks: order.remarks || '',
+    main_crm_receipt_no: mainSync?.receipt_no || null,
     extracted_data: safeJsonParse(order.extracted_json, {})
   };
 }
 
 /**
- * Updates CRM order status (useful from admin UI).
+ * Updates CRM order status and optional admin remarks, returning the updated order.
  */
-export function updateOrderStatus(orderId, status) {
+export function updateOrderStatus(orderId, status, remarks = undefined) {
   const db = getDb();
-  const info = db.prepare('UPDATE crm_orders SET status = ? WHERE order_id = ?').run(status, orderId);
-  return info.changes > 0;
+  const ts = nowIso();
+  let info;
+  if (remarks !== undefined) {
+    info = db
+      .prepare('UPDATE crm_orders SET status = ?, remarks = ?, updated_at = ? WHERE order_id = ?')
+      .run(String(status), String(remarks), ts, orderId);
+  } else {
+    info = db
+      .prepare('UPDATE crm_orders SET status = ?, updated_at = ? WHERE order_id = ?')
+      .run(String(status), ts, orderId);
+  }
+  if (info.changes === 0) return null;
+  const row = db.prepare('SELECT * FROM crm_orders WHERE order_id = ?').get(orderId);
+  return row
+    ? {
+        ...row,
+        remarks: row.remarks || '',
+        extracted_data: safeJsonParse(row.extracted_json, {})
+      }
+    : null;
+}
+
+function last10Digits(value) {
+  const digits = String(value || '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+function sanitizeSqlIdent(value, fallback) {
+  const clean = String(value || '').trim();
+  return /^[A-Za-z0-9_]+$/.test(clean) ? clean : fallback;
+}
+
+function getCrmColumnMap() {
+  return {
+    table: sanitizeSqlIdent(process.env.CRM_TABLE_NAME, 'orders'),
+    id: sanitizeSqlIdent(process.env.CRM_COL_ID, 'id'),
+    name: sanitizeSqlIdent(process.env.CRM_COL_NAME, 'customer_name'),
+    phone: sanitizeSqlIdent(process.env.CRM_COL_PHONE, 'mobile'),
+    service: sanitizeSqlIdent(process.env.CRM_COL_SERVICE, 'service_name'),
+    fee: sanitizeSqlIdent(process.env.CRM_COL_FEE, 'total_amount'),
+    paid: sanitizeSqlIdent(process.env.CRM_COL_PAID, 'paid_amount'),
+    status: sanitizeSqlIdent(process.env.CRM_COL_STATUS, 'status'),
+    remark: sanitizeSqlIdent(process.env.CRM_COL_REMARK, 'remarks')
+  };
+}
+
+function normalizeCrmRecord(row, cols = null) {
+  if (!row) return null;
+  const orderId =
+    (cols ? row[cols.id] : undefined) ?? row.order_id ?? row.application_id ?? row.id ?? '';
+  const customerName =
+    (cols ? row[cols.name] : undefined) ?? row.customer_name ?? row.name ?? 'Customer';
+  const phone =
+    (cols ? row[cols.phone] : undefined) ?? row.phone ?? row.mobile ?? '';
+  const serviceName =
+    (cols ? row[cols.service] : undefined) ?? row.service_name ?? row.service ?? '';
+  const totalAmount = Number(
+    (cols ? row[cols.fee] : undefined) ?? row.total_amount ?? row.fee ?? row.amount ?? 0
+  );
+  const paidAmount = Number(
+    (cols ? row[cols.paid] : undefined) ?? row.paid_amount ?? row.amount ?? totalAmount
+  );
+  const balanceDue = Math.max(0, totalAmount - paidAmount);
+  const status = (cols ? row[cols.status] : undefined) ?? row.status ?? 'Pending';
+  const remarks = (cols ? row[cols.remark] : undefined) ?? row.remarks ?? row.remark ?? '';
+
+  return {
+    order_id: String(orderId),
+    customer_name: String(customerName),
+    phone: String(phone),
+    service_name: String(serviceName),
+    total_amount: totalAmount,
+    paid_amount: paidAmount,
+    balance_due: balanceDue,
+    amount: paidAmount || totalAmount,
+    status: String(status),
+    remarks: String(remarks || ''),
+    created_at: row.created_at || null,
+    extracted_data: row.extracted_json ? safeJsonParse(row.extracted_json, {}) : {}
+  };
+}
+
+let mysqlPoolCache = null;
+let mysqlPoolKey = '';
+
+async function getMysqlPool() {
+  const mysqlUrl = process.env.CRM_MYSQL_URL?.trim();
+  const host = process.env.CRM_MYSQL_HOST?.trim();
+  const port = Number(process.env.CRM_MYSQL_PORT || 3306);
+  const user = process.env.CRM_MYSQL_USER?.trim();
+  const password = process.env.CRM_MYSQL_PASSWORD ?? '';
+  const database = process.env.CRM_MYSQL_DATABASE?.trim();
+
+  if (!mysqlUrl && (!host || !database || !user)) {
+    return null;
+  }
+
+  const nextKey = mysqlUrl || `${host}:${port}:${user}:${database}`;
+  if (mysqlPoolCache && mysqlPoolKey === nextKey) {
+    return mysqlPoolCache;
+  }
+
+  if (mysqlPoolCache) {
+    await mysqlPoolCache.end().catch(() => {});
+    mysqlPoolCache = null;
+  }
+
+  const mysql = await import('mysql2/promise');
+  mysqlPoolCache = mysqlUrl
+    ? mysql.createPool(mysqlUrl)
+    : mysql.createPool({
+        host,
+        port,
+        user,
+        password,
+        database,
+        waitForConnections: true,
+        connectionLimit: 5,
+        connectTimeout: 5000
+      });
+  mysqlPoolKey = nextKey;
+  return mysqlPoolCache;
+}
+
+function queryLocalOrdersByPhoneOrQuery(query, fallbackPhone = null) {
+  const db = getDb();
+  const cleanQuery = String(query || '').trim();
+
+  if (cleanQuery) {
+    // 1. Exact Order / Application ID match
+    const byOrderId = db
+      .prepare('SELECT * FROM crm_orders WHERE UPPER(order_id) = ? ORDER BY id DESC LIMIT 10')
+      .all(cleanQuery.toUpperCase());
+    if (byOrderId.length > 0) {
+      return byOrderId.map((r) => normalizeCrmRecord(r));
+    }
+
+    // 2. Normalized 10-digit mobile number match
+    const query10 = last10Digits(cleanQuery);
+    if (query10.length === 10) {
+      const candidates = db
+        .prepare('SELECT * FROM crm_orders WHERE phone LIKE ? ORDER BY id DESC LIMIT 25')
+        .all(`%${query10}`);
+      const matched = candidates.filter((r) => last10Digits(r.phone) === query10);
+      if (matched.length > 0) {
+        return matched.map((r) => normalizeCrmRecord(r));
+      }
+    }
+
+    // 3. Partial customer name or partial Order ID match (when query contains letters)
+    if (/[a-zA-Z]/.test(cleanQuery) && cleanQuery.length >= 2) {
+      const likeTerm = `%${cleanQuery.toLowerCase()}%`;
+      const byNameOrPartialId = db
+        .prepare(
+          'SELECT * FROM crm_orders WHERE LOWER(customer_name) LIKE ? OR LOWER(order_id) LIKE ? ORDER BY id DESC LIMIT 10'
+        )
+        .all(likeTerm, likeTerm);
+      if (byNameOrPartialId.length > 0) {
+        return byNameOrPartialId.map((r) => normalizeCrmRecord(r));
+      }
+    }
+
+    return [];
+  }
+
+  // Fallback to sender's own 10-digit phone when no explicit query was passed
+  const sender10 = last10Digits(fallbackPhone);
+  if (sender10.length === 10) {
+    const candidates = db
+      .prepare('SELECT * FROM crm_orders WHERE phone LIKE ? ORDER BY id DESC LIMIT 25')
+      .all(`%${sender10}`);
+    return candidates
+      .filter((r) => last10Digits(r.phone) === sender10)
+      .map((r) => normalizeCrmRecord(r));
+  }
+
+  return [];
+}
+
+function parseServicesDisplay(serviceStr, servicesJsonRaw) {
+  const base = String(serviceStr || '').trim();
+  const arr = safeJsonParse(servicesJsonRaw, []);
+  if (Array.isArray(arr) && arr.length > 0) {
+    const names = arr
+      .map((item) => (typeof item === 'string' ? item : item?.service || item?.name || ''))
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (names.length > 0) return names.join(', ');
+  }
+  return base || 'Service';
+}
+
+function getTodayIstDateLocal() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
+}
+
+/**
+ * Inserts a confirmed WhatsApp order into the main Abhimex CRM SQLite `entries` table
+ * and increments `shop_settings.next_receipt_no` atomically when ABHIMEX_CRM_DB_PATH exists.
+ */
+function syncOrderToMainCrm({
+  orderId,
+  customer_name,
+  phone,
+  service_name,
+  base_fee,
+  extra_fee,
+  extra_reason,
+  total_fee,
+  paid_amount,
+  utr_number,
+  ts
+}) {
+  const crmPath = process.env.ABHIMEX_CRM_DB_PATH?.trim();
+  if (!crmPath || !fs.existsSync(crmPath)) {
+    return null;
+  }
+
+  let crmDb = null;
+  try {
+    crmDb = new DatabaseSync(crmPath);
+    crmDb.exec('PRAGMA busy_timeout = 5000;');
+    crmDb.exec('BEGIN IMMEDIATE');
+
+    // Read next_receipt_no from shop_settings WHERE id = 1 (or first row) and increment
+    let receiptNo = 1001;
+    let foundSettings = false;
+    const hasShopSettings = crmDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'shop_settings'")
+      .get();
+    if (hasShopSettings) {
+      const settingsCols = crmDb.prepare('PRAGMA table_info(shop_settings)').all().map((c) => c.name);
+      if (settingsCols.includes('next_receipt_no')) {
+        const row =
+          (settingsCols.includes('id')
+            ? crmDb.prepare('SELECT rowid AS _rid, next_receipt_no FROM shop_settings WHERE id = 1').get()
+            : null) ||
+          crmDb.prepare('SELECT rowid AS _rid, next_receipt_no FROM shop_settings LIMIT 1').get();
+        if (row) {
+          foundSettings = true;
+          receiptNo = Number(row.next_receipt_no || 1001);
+          if (settingsCols.includes('updated_at')) {
+            crmDb
+              .prepare('UPDATE shop_settings SET next_receipt_no = next_receipt_no + 1, updated_at = ? WHERE rowid = ?')
+              .run(ts, row._rid);
+          } else {
+            crmDb
+              .prepare('UPDATE shop_settings SET next_receipt_no = next_receipt_no + 1 WHERE rowid = ?')
+              .run(row._rid);
+          }
+        }
+      }
+    }
+
+    const entryColsInfo = crmDb.prepare('PRAGMA table_info(entries)').all();
+    const entryCols = entryColsInfo.map((c) => c.name);
+    if (entryCols.length === 0) {
+      crmDb.exec('ROLLBACK');
+      return null;
+    }
+
+    if (!foundSettings) {
+      const maxRow = crmDb.prepare('SELECT COALESCE(MAX(CAST(receipt_no AS INTEGER)), 1000) AS m FROM entries').get();
+      receiptNo = Number(maxRow?.m || 1000) + 1;
+    }
+
+    const mobile10 = last10Digits(phone) || String(phone || '');
+    const totalNum = Number(total_fee || 0);
+    const paidNum = Number(paid_amount ?? totalNum);
+    const balanceNum = Math.max(0, totalNum - paidNum);
+    const baseNum = Number(base_fee ?? totalNum);
+    const extraNum = Number(extra_fee ?? 0);
+
+    const servicesJson = JSON.stringify([{ name: service_name, fee: totalNum }]);
+    const noteText =
+      `Booked via WhatsApp AI Agent | UTR: ${utr_number}` +
+      (extra_reason ? ` | ${extra_reason}` : '') +
+      ` (Bot Order: ${orderId})`;
+    const dateIst = getTodayIstDateLocal();
+
+    const candidateValues = {
+      receipt_no: receiptNo,
+      date: dateIst,
+      name: customer_name || 'WhatsApp Customer',
+      mobile: mobile10,
+      service: service_name,
+      services_json: servicesJson,
+      token: '',
+      total: totalNum,
+      paid: paidNum,
+      balance: balanceNum,
+      pay_mode: 'UPI',
+      status: 'Pending',
+      notes: noteText,
+      follow_date: '',
+      follow_type: '',
+      follow_done: 0,
+      priority: 'normal',
+      receipt_mode: 'full',
+      agent: 'WhatsApp Bot',
+      base_fee: baseNum,
+      extra_fee: extraNum,
+      created_at: ts,
+      updated_at: ts
+    };
+
+    const idCol = entryColsInfo.find((c) => c.name === 'id');
+    if (idCol && !/INT/i.test(String(idCol.type || ''))) {
+      candidateValues.id = `wa_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    }
+
+    const insertCols = Object.keys(candidateValues).filter((col) => entryCols.includes(col));
+    const placeholders = insertCols.map(() => '?').join(', ');
+    const insertVals = insertCols.map((col) => candidateValues[col]);
+
+    crmDb
+      .prepare(`INSERT INTO entries (${insertCols.join(', ')}) VALUES (${placeholders})`)
+      .run(...insertVals);
+
+    crmDb.exec('COMMIT');
+    return { synced: true, receipt_no: receiptNo };
+  } catch (err) {
+    try {
+      crmDb?.exec('ROLLBACK');
+    } catch {
+      // ignore rollback errors
+    }
+    console.error('[Main CRM Sync] Failed inserting into main CRM entries:', err.message);
+    return null;
+  } finally {
+    try {
+      crmDb?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+/**
+ * Queries the main Abhimex CRM SQLite database (`ABHIMEX_CRM_DB_PATH`) in safe read-only mode
+ * and merges/falls back to local `crm_orders`.
+ * Matches 10-digit mobile, receipt_no, portal token, or partial customer name.
+ */
+export function queryMainCrmEntries(searchQuery) {
+  const cleanQuery = String(searchQuery || '').trim();
+  if (!cleanQuery) return [];
+
+  const noHash = cleanQuery.replace(/^#/, '').trim();
+  const digits10 = last10Digits(cleanQuery);
+  const crmPath = process.env.ABHIMEX_CRM_DB_PATH?.trim();
+
+  let mainRows = [];
+  if (crmPath && fs.existsSync(crmPath)) {
+    let crmDb = null;
+    try {
+      crmDb = new DatabaseSync(crmPath, { readOnly: true });
+      crmDb.exec('PRAGMA busy_timeout = 3000;');
+
+      const entryCols = crmDb.prepare('PRAGMA table_info(entries)').all().map((c) => c.name);
+      const hasIsDeleted = entryCols.includes('is_deleted');
+      const notDeletedClause = hasIsDeleted ? 'AND COALESCE(is_deleted, 0) = 0' : '';
+
+      const whereParts = [];
+      const params = [];
+
+      if (digits10.length === 10) {
+        whereParts.push("REPLACE(REPLACE(REPLACE(COALESCE(mobile, ''), ' ', ''), '-', ''), '+', '') LIKE ?");
+        params.push(`%${digits10}`);
+      }
+      if (noHash) {
+        whereParts.push('CAST(receipt_no AS TEXT) = ?');
+        params.push(noHash);
+        whereParts.push("LOWER(COALESCE(token, '')) = LOWER(?)");
+        params.push(noHash);
+        if (noHash.length >= 3) {
+          whereParts.push("LOWER(COALESCE(token, '')) LIKE LOWER(?)");
+          params.push(`%${noHash}%`);
+        }
+      }
+      if (/[a-zA-Z]/.test(cleanQuery) && cleanQuery.length >= 2) {
+        whereParts.push("LOWER(COALESCE(name, '')) LIKE LOWER(?)");
+        params.push(`%${cleanQuery}%`);
+      }
+
+      if (whereParts.length > 0) {
+        const sql = `
+          SELECT receipt_no, date, name, mobile, service, services_json, token, total, paid, balance, status, notes, updated_at, created_at
+          FROM entries
+          WHERE (${whereParts.join(' OR ')}) ${notDeletedClause}
+          ORDER BY COALESCE(created_at, date, '') DESC, CAST(receipt_no AS INTEGER) DESC
+          LIMIT 15
+        `;
+        const rawRows = crmDb.prepare(sql).all(...params);
+        mainRows = rawRows
+          .filter((row) => {
+            if (digits10.length === 10 && !/[a-zA-Z]/.test(cleanQuery)) {
+              return (
+                last10Digits(row.mobile) === digits10 ||
+                String(row.receipt_no) === noHash ||
+                String(row.token || '').toLowerCase() === noHash.toLowerCase()
+              );
+            }
+            return true;
+          })
+          .slice(0, 10)
+          .map((row) => {
+            const totalAmt = Number(row.total ?? 0);
+            const paidAmt = Number(row.paid ?? 0);
+            const balAmt =
+              row.balance !== null && row.balance !== undefined
+                ? Number(row.balance)
+                : Math.max(0, totalAmt - paidAmt);
+            return {
+              source: 'main_crm',
+              receipt_no: row.receipt_no != null ? String(row.receipt_no) : '',
+              order_id: row.receipt_no != null ? `#${row.receipt_no}` : String(row.token || ''),
+              token: row.token ? String(row.token) : '',
+              date: row.date || (row.created_at ? String(row.created_at).slice(0, 10) : ''),
+              customer_name: row.name || 'Customer',
+              phone: row.mobile || '',
+              service_name: parseServicesDisplay(row.service, row.services_json),
+              total_amount: totalAmt,
+              paid_amount: paidAmt,
+              balance_due: balAmt,
+              amount: paidAmt || totalAmt,
+              status: row.status || 'Pending',
+              remarks: row.notes || '',
+              created_at: row.created_at || row.date || null,
+              updated_at: row.updated_at || row.created_at || null
+            };
+          });
+      }
+    } catch (err) {
+      console.warn('[Main CRM Read] Failed querying ABHIMEX_CRM_DB_PATH; falling back to local:', err.message);
+    } finally {
+      try {
+        crmDb?.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  // Merge/fallback with local bot `crm_orders`
+  const localRows = queryLocalOrdersByPhoneOrQuery(cleanQuery, null).map((r) => ({
+    ...r,
+    source: 'local_bot',
+    receipt_no: r.order_id,
+    token: r.token || '',
+    date: r.created_at ? String(r.created_at).slice(0, 10) : ''
+  }));
+
+  if (mainRows.length === 0) {
+    return localRows.slice(0, 10);
+  }
+
+  // Deduplicate local rows that were already synced into main_crm notes
+  const mainNotesConcat = mainRows.map((m) => m.remarks).join('\n');
+  const uniqueLocal = localRows.filter((lr) => !mainNotesConcat.includes(lr.order_id));
+
+  return [...mainRows, ...uniqueLocal].slice(0, 10);
+}
+
+/**
+ * Queries orders from Main CRM SQLite (if ABHIMEX_CRM_DB_PATH exists), external MySQL/API (if configured),
+ * or local SQLite `crm_orders`.
+ */
+export async function getOrdersByPhoneOrQuery(query, fallbackPhone = null) {
+  const mode = (process.env.CRM_LOOKUP_MODE || 'local').trim().toLowerCase();
+  const effectiveQuery = String(query || '').trim() || (fallbackPhone ? last10Digits(fallbackPhone) : '');
+  if (!effectiveQuery) return [];
+
+  if (mode === 'local' || (process.env.ABHIMEX_CRM_DB_PATH && fs.existsSync(process.env.ABHIMEX_CRM_DB_PATH.trim()))) {
+    const crmResults = queryMainCrmEntries(effectiveQuery);
+    if (crmResults.length > 0 || mode === 'local') {
+      return crmResults;
+    }
+  }
+
+  if (mode === 'api') {
+    if (!process.env.CRM_API_URL) {
+      console.warn('[CRM Lookup] CRM_LOOKUP_MODE=api but CRM_API_URL is empty; falling back to local SQLite.');
+    } else {
+      try {
+        const url = new URL(process.env.CRM_API_URL);
+        url.searchParams.set('q', effectiveQuery);
+        const q10 = last10Digits(effectiveQuery);
+        if (q10.length === 10) url.searchParams.set('phone', q10);
+        const headers = { Accept: 'application/json' };
+        if (process.env.CRM_API_KEY) {
+          headers.Authorization = `Bearer ${process.env.CRM_API_KEY}`;
+        }
+        const res = await fetch(url.toString(), {
+          headers,
+          signal: AbortSignal.timeout(5000)
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const list = Array.isArray(data) ? data : data.orders || data.data || [];
+          const cols = getCrmColumnMap();
+          return list.map((r) => normalizeCrmRecord(r, cols));
+        }
+        console.warn(`[CRM Lookup] External API returned HTTP ${res.status}; falling back to local SQLite.`);
+      } catch (err) {
+        console.warn('[CRM Lookup] External API lookup failed; falling back to local SQLite:', err.message);
+      }
+    }
+  }
+
+  if (mode === 'mysql') {
+    try {
+      const pool = await getMysqlPool();
+      if (!pool) {
+        console.warn('[CRM Lookup] MySQL config incomplete (set CRM_MYSQL_HOST, CRM_MYSQL_USER, CRM_MYSQL_DATABASE); falling back to local SQLite.');
+      } else {
+        const cols = getCrmColumnMap();
+        const q10 = last10Digits(effectiveQuery);
+        const hasLetters = /[a-zA-Z]/.test(effectiveQuery);
+
+        let sql;
+        let params;
+        if (q10.length === 10 && !hasLetters) {
+          // Match normalized 10-digit phone or exact ID
+          sql = `SELECT * FROM \`${cols.table}\`
+                 WHERE REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(\`${cols.phone}\`, ''), ' ', ''), '-', ''), '+', ''), '(', '') LIKE ?
+                    OR UPPER(CAST(\`${cols.id}\` AS CHAR)) = UPPER(?)
+                 ORDER BY \`${cols.id}\` DESC LIMIT 10`;
+          params = [`%${q10}`, effectiveQuery];
+        } else {
+          const likeTerm = `%${effectiveQuery.toLowerCase()}%`;
+          sql = `SELECT * FROM \`${cols.table}\`
+                 WHERE UPPER(CAST(\`${cols.id}\` AS CHAR)) = UPPER(?)
+                    OR LOWER(COALESCE(\`${cols.name}\`, '')) LIKE ?
+                    OR LOWER(CAST(\`${cols.id}\` AS CHAR)) LIKE ?
+                 ORDER BY \`${cols.id}\` DESC LIMIT 10`;
+          params = [effectiveQuery, likeTerm, likeTerm];
+        }
+
+        const [rows] = await pool.execute(sql, params);
+        let normalized = Array.isArray(rows) ? rows.map((r) => normalizeCrmRecord(r, cols)) : [];
+        if (q10.length === 10 && !hasLetters) {
+          normalized = normalized.filter(
+            (r) => last10Digits(r.phone) === q10 || r.order_id.toUpperCase() === effectiveQuery.toUpperCase()
+          );
+        }
+        return normalized;
+      }
+    } catch (err) {
+      console.warn('[CRM Lookup] External MySQL lookup failed; falling back to local SQLite:', err.message);
+    }
+  }
+
+  return queryMainCrmEntries(effectiveQuery);
+}
+
+/**
+ * Backward-compatible alias for `getOrdersByPhoneOrQuery`.
+ */
+export async function getOrdersByPhoneOrOrderId(phone, orderId = null) {
+  return getOrdersByPhoneOrQuery(orderId || '', orderId ? null : phone);
 }
 
 /**
@@ -403,6 +1309,7 @@ export function getCrmOrders(limit = 100) {
   const db = getDb();
   return db.prepare('SELECT * FROM crm_orders ORDER BY id DESC LIMIT ?').all(limit).map((r) => ({
     ...r,
+    remarks: r.remarks || '',
     extracted_data: safeJsonParse(r.extracted_json, {})
   }));
 }

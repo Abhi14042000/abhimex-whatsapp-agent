@@ -1,32 +1,13 @@
 import fs from 'node:fs';
-import path from 'node:path';
 import { GoogleGenAI, Type } from '@google/genai';
+import { getServiceByKey, getServices } from './db.js';
 
-const SERVICES_PATH = path.resolve('./services.json');
-
-let cachedServicesMtime = 0;
-let cachedCatalog = null;
-
-/**
- * Loads services.json and reloads automatically if modified on disk.
- */
-export function loadCatalog() {
-  const stat = fs.statSync(SERVICES_PATH);
-  if (!cachedCatalog || stat.mtimeMs !== cachedServicesMtime) {
-    const raw = fs.readFileSync(SERVICES_PATH, 'utf8');
-    cachedCatalog = JSON.parse(raw);
-    cachedServicesMtime = stat.mtimeMs;
-  }
-  return cachedCatalog;
+export function getServicesList(options = {}) {
+  return getServices(options);
 }
 
-export function getServicesList() {
-  return loadCatalog().services || [];
-}
-
-export function getServiceById(serviceId) {
-  if (!serviceId) return null;
-  return getServicesList().find((s) => s.id === serviceId) || null;
+export function getServiceById(serviceKey, options = {}) {
+  return getServiceByKey(serviceKey, options);
 }
 
 function getModelName() {
@@ -68,7 +49,7 @@ function extractJsonFromText(text) {
 
 /**
  * Calls `ai.models.generateContent` with structured JSON schema enforcement,
- * fast thinkingBudget=0 config, and at most 1 fast 1-second retry on transient errors.
+ * minimal thinking latency, and at most 1 fast 1-second retry on transient errors.
  */
 async function callGeminiStructured({ systemInstruction, contents, responseSchema }) {
   const ai = getClient();
@@ -125,39 +106,159 @@ function buildMediaPart(filePath, mimeType) {
   };
 }
 
-/**
- * Analyzes customer text messages for language, intent, and service detection.
- * Uses an ultra-compact prompt when the session is IDLE/NEW for 1-2s replies.
- */
-export async function processTextEnquiry({ message, session }) {
-  const catalog = loadCatalog();
-  const isNewSession = session.state === 'IDLE' && !session.service_id;
+export function getTodayIstDate() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
+}
 
-  const compactServices = catalog.services
-    .map((s) => `${s.id}: ${s.name} / ${s.name_mr} (₹${s.fee})`)
+export function getConfiguredMerchantInfo() {
+  const merchantName =
+    process.env.MERCHANT_NAME?.trim() ||
+    'Abhimex Multiservices, Gaikwad Abhishek, Abhishek Ramlal Gaikwad';
+  const rawUpi = process.env.MERCHANT_UPI_ID?.trim() || process.env.UPI_ID?.trim() || '';
+  const merchantUpi = rawUpi && rawUpi !== 'yourupi@bank' ? rawUpi : '';
+  const bankDetails = process.env.BANK_DETAILS?.trim() || '';
+  return { merchantName, merchantUpi, bankDetails };
+}
+
+/**
+ * Case-insensitive, token-set matching for MERCHANT_NAME and MERCHANT_UPI_ID (both comma-separated).
+ * Handles banking formats like "ABHISHEK RAMLAL GAIKWAD" vs "GAIKWAD ABHISHEK RAMLAL" vs "Abhishek Ramlal Gaikwad".
+ */
+export function verifyMerchantReceiver(receiverName, receiverUpi) {
+  const configuredNames = String(process.env.MERCHANT_NAME || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const allowedNames = Array.from(
+    new Set([
+      ...configuredNames,
+      'Abhimex Multiservices',
+      'Gaikwad Abhishek',
+      'Abhishek Ramlal Gaikwad'
+    ])
+  );
+
+  const normalizeText = (str) =>
+    String(str || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const normReceiverName = normalizeText(receiverName);
+  const receiverTokens = new Set(normReceiverName.split(' ').filter((t) => t.length >= 2));
+
+  const normReceiverUpi = String(receiverUpi || '').trim().toLowerCase();
+  const isMaskedUpi = normReceiverUpi.includes('*') || normReceiverUpi.includes('xxx');
+
+  const allowedUpis = String(process.env.MERCHANT_UPI_ID || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((u) => Boolean(u) && u !== 'yourupi@bank');
+
+  let upiMatched = false;
+  if (allowedUpis.length > 0 && normReceiverUpi && !isMaskedUpi) {
+    upiMatched = allowedUpis.includes(normReceiverUpi);
+  }
+
+  let nameMatched = false;
+  if (normReceiverName) {
+    for (const candidate of allowedNames) {
+      const normCandidate = normalizeText(candidate);
+      if (!normCandidate) continue;
+      if (normReceiverName.includes(normCandidate) || normCandidate.includes(normReceiverName)) {
+        nameMatched = true;
+        break;
+      }
+      const candidateTokens = normCandidate.split(' ').filter((t) => t.length >= 2);
+      if (candidateTokens.length > 0 && candidateTokens.every((t) => receiverTokens.has(t))) {
+        nameMatched = true;
+        break;
+      }
+    }
+  }
+
+  if (upiMatched || nameMatched) {
+    return { ok: true };
+  }
+
+  return {
+    ok: false,
+    reason: receiverName || receiverUpi
+      ? `Wrong receiver "${receiverName || 'Unknown'}"${receiverUpi ? ` (${receiverUpi})` : ''}`
+      : 'Receiver name/UPI missing on receipt'
+  };
+}
+
+/**
+ * Analyzes customer text messages using active services loaded dynamically from SQLite.
+ * Passes exact MERCHANT_NAME, MERCHANT_UPI_ID, and BANK_DETAILS so Gemini never hallucinates fake UPI IDs.
+ */
+export async function processTextEnquiry({ message, session, isStaff = false }) {
+  const activeServices = getServices({ includeInactive: false });
+  const isNewSession = session.state === 'IDLE' && !session.service_id;
+  const { merchantName, merchantUpi, bankDetails } = getConfiguredMerchantInfo();
+
+  const catalogLines = activeServices
+    .map((s) => {
+      const docs = (s.required_docs || []).map((d) => d.label).join(', ');
+      return `- ${s.service_key}: ${s.name} (${s.name_mr}) | Fee: ₹${s.fee} | Duration: ${s.duration} | Docs: [${docs}]${s.notes ? ` | Note: ${s.notes}` : ''}`;
+    })
     .join('\n');
+
+  const paymentAntiHallucinationRule =
+    `STRICT PAYMENT DETAILS RULE (NEVER HALLUCINATE):
+- NEVER invent or guess a fake UPI ID like "abhimex@upi" or "abhimexmultiservices@upi".
+- Allowed Merchant Name(s): ${merchantName}
+- Official Merchant UPI ID: ${merchantUpi || 'Use the official Payment QR Code image sent by our bot'}
+- Bank Details: ${bankDetails || 'Not configured (pay via official QR / UPI ID above)'}
+- Only share these exact values if the customer asks for payment/UPI/bank details.
+- If the customer asks for the QR code, payment link, or UPI ID, set wants_payment_qr=true.`;
+
+  const rentRule =
+    `RENT / MISSING ADDRESS PROOF ADD-ON RULE:
+- If customer mentions living on rent (भाड्याने राहतो / rent / rented house) OR lacking an electricity bill / property tax receipt / address proof (लाईट बिल नाही / address proof नाही / घरपट्टी नाही), set needs_rent_addon=true.
+- Explain politely in Marathi (or English if writing in English) that Abhimex Multiservices will prepare a *Sahamati Patra / Rent Agreement* for *₹300 extra*, and we will also need *House Owner's Aadhaar Card* and *House Owner's Passport Photo*.`;
+
+  const statusCheckRule =
+    `APPLICATION / ORDER STATUS RULE:
+- If the sender asks about an application/order status (e.g., "status kay ahe", "maza form tayar jhala ka", "status check", "status", "check status", "certificate kadhi milnar", or sends a Receipt No like "1005" / "#1005", Token No, or Order ID like "ABX-20261211-6110"), set intent="CHECK_STATUS".
+- Extract any 10/12-digit mobile number, Receipt No (e.g. "1005"), Token No, Order ID ("ABX-..."), OR customer name mentioned for lookup into lookup_query (e.g., "status check Rahul" -> lookup_query="Rahul"; "status 1005" -> lookup_query="1005"; "status check" alone -> lookup_query=null).${isStaff ? '\n- NOTE: Sender is an Abhimex Office/Staff member.' : ''}`;
 
   let systemInstruction;
   if (isNewSession) {
-    systemInstruction = `WhatsApp assistant for ${catalog.business.name} (${catalog.business.location}).
-Services:\n${compactServices}
+    systemInstruction = `WhatsApp assistant for Abhimex Multiservices (Dhayari, Pune).
+Active Services:\n${catalogLines}
 Rules:
 - Reply in Marathi (Devanagari) if user writes Marathi/Roman-Marathi or ambiguous greeting ("Hi","Hello","Namaskar"); reply in English if user writes clear English.
-- If user greets or asks services, welcome them warmly and list the 6 services with fees.
-- If user asks for a specific service, set intent="SELECT_SERVICE" and selected_service_id to its exact id.
-- Be concise and WhatsApp-friendly.`;
+- On greetings/info: set intent="GREETING_OR_INFO".
+- Whenever customer asks about or selects a service (by name or number 1-${activeServices.length}), set intent="SELECT_SERVICE", selected_service_id to its exact service_key, and clearly state Service Fee (₹), Processing Duration, and Required Documents list using clean line breaks.
+${statusCheckRule}
+${rentRule}
+${paymentAntiHallucinationRule}`;
   } else {
     const remainingDocs = (session.required_docs || [])
       .filter((reqDoc) => !(session.collected_docs || []).some((c) => c.doc_key === reqDoc.key))
       .map((d) => d.label);
 
-    systemInstruction = `WhatsApp assistant for ${catalog.business.name} (${catalog.business.location}).
-Services:\n${compactServices}
-Session: state=${session.state}, service=${session.service_name || 'None'} (${session.service_id || 'None'}, ₹${session.service_fee || 0}), remaining_docs=${JSON.stringify(remainingDocs)}, lang=${session.preferred_lang || 'mr'}.
+    const totalFee = Number(session.base_fee || session.service_fee || 0) + Number(session.extra_fee || 0);
+
+    systemInstruction = `WhatsApp assistant for Abhimex Multiservices (Dhayari, Pune).
+Active Services:\n${catalogLines}
+Current Session: state=${session.state}, service=${session.service_name || 'None'} (${session.service_id || 'None'}), base_fee=₹${session.base_fee || 0}, extra_fee=₹${session.extra_fee || 0}, total_fee=₹${totalFee}, remaining_docs=${JSON.stringify(remainingDocs)}, lang=${session.preferred_lang || 'mr'}.
 Rules:
 - Match customer language ("mr" Marathi Devanagari or "en" English).
-- Intents: SELECT_SERVICE (set selected_service_id), GREETING_OR_INFO, STATUS_CHECK, RESET_SESSION (cancel/restart), GENERAL_QUERY.
-- Never invent fees or services outside the list. Keep reply concise.`;
+- Intents: SELECT_SERVICE (set selected_service_id to service_key), CHECK_STATUS (checking submitted/paid application status or sending ABX-... order ID), STATUS_CHECK (asking which docs/payment are pending in current session), GREETING_OR_INFO, RESET_SESSION (cancel/restart), GENERAL_QUERY.
+- Always state exact Fee (₹), Duration, and Required Documents with clean WhatsApp line breaks.
+${statusCheckRule}
+${rentRule}
+${paymentAntiHallucinationRule}`;
   }
 
   const responseSchema = {
@@ -166,12 +267,25 @@ Rules:
       detected_language: { type: Type.STRING, enum: ['mr', 'en'] },
       intent: {
         type: Type.STRING,
-        enum: ['GREETING_OR_INFO', 'SELECT_SERVICE', 'STATUS_CHECK', 'RESET_SESSION', 'GENERAL_QUERY']
+        enum: ['GREETING_OR_INFO', 'SELECT_SERVICE', 'CHECK_STATUS', 'STATUS_CHECK', 'RESET_SESSION', 'GENERAL_QUERY']
       },
       selected_service_id: {
         type: Type.STRING,
         nullable: true,
-        description: 'Exact service id from catalog if selected, else null.'
+        description: 'Exact service_key from Active Services if selected, else null.'
+      },
+      lookup_query: {
+        type: Type.STRING,
+        nullable: true,
+        description: '10/12-digit mobile number, Order/Application ID, or partial customer name provided for CHECK_STATUS, else null.'
+      },
+      needs_rent_addon: {
+        type: Type.BOOLEAN,
+        description: 'True if customer says they live on rent or lack electricity bill / property tax / address proof.'
+      },
+      wants_payment_qr: {
+        type: Type.BOOLEAN,
+        description: 'True if customer asks for QR code, payment link, scanner, or UPI ID to pay.'
       },
       customer_name_if_mentioned: {
         type: Type.STRING,
@@ -186,6 +300,9 @@ Rules:
       'detected_language',
       'intent',
       'selected_service_id',
+      'lookup_query',
+      'needs_rent_addon',
+      'wants_payment_qr',
       'customer_name_if_mentioned',
       'reply_message'
     ]
@@ -211,9 +328,11 @@ Service: "${session.service_name || 'citizen service'}".
 Remaining required docs: ${JSON.stringify(remainingDocs.map((d) => ({ key: d.key, label: d.label, hints: d.hints })))}
 Tasks:
 1. Check is_clear (false if blurry, cut off, dark, or unreadable; explain in quality_issue).
-2. Identify detected_doc_type (e.g. "Aadhaar Card", "PAN Card", "Electricity Bill", "Ration Card", "School Leaving Certificate", "Salary Slip", "Passport Size Photo", "UPI Payment Screenshot", "Unknown").
+2. Identify detected_doc_type (e.g. "Aadhaar Card", "PAN Card", "Electricity Bill", "Ration Card", "School Leaving Certificate", "Salary Slip", "Passport Size Photo", "House Owner Aadhaar Card", "House Owner Passport Photo", "UPI Payment Screenshot", "Unknown").
 3. Set is_payment_screenshot=true if this is a UPI payment receipt.
-4. Set matched_doc_key to ONE key from remaining required docs if clear & matching, else null. For Rent Agreement Aadhaar slots, use caption ("${caption || ''}") or pick first remaining Aadhaar slot.
+4. Set matched_doc_key to ONE key from remaining required docs if clear & matching, else null.
+   - If both applicant Aadhaar and house_owner_aadhaar / owner_aadhaar / tenant_aadhaar exist, use caption ("${caption || ''}") if present, otherwise match applicant's own aadhaar_card first, or owner/tenant slot if aadhaar_card is already collected.
+   - Same for passport_photo vs house_owner_photo.
 5. Extract full_name, id_number, dob, address (null if absent).
 6. Write polite reply_message in ${lang === 'en' ? 'English' : 'Marathi (Devanagari)'}.`;
 
@@ -260,22 +379,31 @@ Tasks:
 }
 
 /**
- * Uses Gemini Vision to validate a UPI payment screenshot/PDF, verify exact service fee,
- * and extract the 12-digit UTR number and payment app.
+ * Uses Gemini Vision to validate a UPI payment screenshot/PDF:
+ * extracts receiver_name, receiver_upi, payment_date, payment_time, paid_amount, utr_number, payment_app.
  */
 export async function verifyPaymentScreenshot({ filePath, mimeType, expectedAmount, session }) {
   const lang = session.preferred_lang || 'mr';
   const mediaPart = buildMediaPart(filePath, mimeType);
+  const todayIst = getTodayIstDate();
 
-  const systemInstruction = `UPI payment verification AI for Abhimex Multiservices. Expected fee: ₹${expectedAmount} for "${session.service_name}".
-Verify:
-1. is_valid_upi_receipt=true ONLY if completed/successful UPI receipt (reject Pending/Failed/QR/random photos).
+  const systemInstruction = `Strict UPI Payment Receipt Verification AI for Abhimex Multiservices (Dhayari, Pune).
+Today's Date (IST): ${todayIst}.
+Expected Amount: ₹${expectedAmount} for "${session.service_name}".
+
+Extract EVERY field accurately from the image/PDF:
+1. is_valid_upi_receipt: true ONLY if this is a completed/successful UPI payment receipt (reject Pending, Failed, Processing, QR code images, or non-receipt photos).
 2. payment_status: SUCCESS | PENDING | FAILED | NOT_A_RECEIPT.
-3. paid_amount: numeric INR amount or null.
-4. amount_matches: true only if paid_amount >= ${expectedAmount}.
-5. utr_number: 12-digit numeric UTR / UPI Ref No / Transaction ID (digits only), or null.
+3. paid_amount: numeric INR amount (e.g. 200 or 500), or null if unreadable.
+4. amount_matches: true ONLY IF paid_amount >= ${expectedAmount}.
+5. utr_number: 12-digit numeric UTR / UPI Ref No / UPI Transaction ID (digits only), or null if not visible.
 6. payment_app: GPay | PhonePe | Paytm | BHIM | Other | null.
-7. Polite reply_message in ${lang === 'en' ? 'English' : 'Marathi (Devanagari)'}.`;
+7. receiver_name: Exact "Paid to" / "Banking Name" / recipient name displayed on the receipt (e.g. "Abhimex Multiservices", "ABHISHEK RAMLAL GAIKWAD", "GAIKWAD ABHISHEK"), or null if not shown.
+8. receiver_upi: Exact RECIPIENT ("To") UPI ID / VPA shown on the receipt, or null if not displayed (NEVER return the sender's "From" UPI ID).
+9. payment_date: Date shown on the receipt converted strictly to "YYYY-MM-DD" format (using year 2026 / current context when "Today" or day/month without year appears), or null if no date is visible.
+10. payment_time: 24-hour "HH:MM" time shown on receipt if visible, else null.
+11. rejection_reason: short English reason if invalid, else null.
+12. reply_message: polite response in ${lang === 'en' ? 'English' : 'Marathi (Devanagari)'}.`;
 
   const responseSchema = {
     type: Type.OBJECT,
@@ -293,6 +421,10 @@ Verify:
         nullable: true,
         enum: ['GPay', 'PhonePe', 'Paytm', 'BHIM', 'Other']
       },
+      receiver_name: { type: Type.STRING, nullable: true },
+      receiver_upi: { type: Type.STRING, nullable: true },
+      payment_date: { type: Type.STRING, nullable: true },
+      payment_time: { type: Type.STRING, nullable: true },
       rejection_reason: { type: Type.STRING, nullable: true },
       reply_message: { type: Type.STRING }
     },
@@ -303,6 +435,10 @@ Verify:
       'amount_matches',
       'utr_number',
       'payment_app',
+      'receiver_name',
+      'receiver_upi',
+      'payment_date',
+      'payment_time',
       'rejection_reason',
       'reply_message'
     ]
@@ -310,7 +446,12 @@ Verify:
 
   return callGeminiStructured({
     systemInstruction,
-    contents: [mediaPart, { text: `Verify this UPI receipt for ₹${expectedAmount} and extract 12-digit UTR.` }],
+    contents: [
+      mediaPart,
+      {
+        text: `Verify this UPI payment receipt for ₹${expectedAmount}. Extract receiver_name, receiver_upi, payment_date (YYYY-MM-DD), paid_amount, 12-digit utr_number, and payment_app.`
+      }
+    ],
     responseSchema
   });
 }

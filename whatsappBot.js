@@ -18,23 +18,45 @@ import {
   addCollectedDocument,
   createCrmOrder,
   getOrCreateSession,
+  getOrdersByPhoneOrQuery,
   isUtrUsed,
   logMessage,
   resetSession,
   updateSession
 } from './db.js';
 import {
+  getConfiguredMerchantInfo,
   getServiceById,
   getServicesList,
+  getTodayIstDate,
   processTextEnquiry,
+  verifyMerchantReceiver,
   verifyPaymentScreenshot,
   verifyUploadedDocument
 } from './geminiService.js';
+export { verifyMerchantReceiver };
 import { ensurePaymentQr } from './scripts/generate-qr.js';
 
 const AUTH_DIR = path.resolve(process.env.AUTH_DIR || './auth_info');
 const UPLOADS_DIR = path.resolve(process.env.UPLOADS_DIR || './uploads');
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024; // 20 MB limit
+export const DEBOUNCE_MS = 3500; // 3.5-second per-customer batch debounce window
+
+const RENT_ADDON_FEE = 300;
+const RENT_EXTRA_DOCS = [
+  {
+    key: 'house_owner_aadhaar',
+    label: "House Owner's Aadhaar Card",
+    label_mr: 'घरमालकाचे आधार कार्ड',
+    hints: ['House owner Aadhaar card', 'Landlord Aadhaar', 'Owner Aadhaar']
+  },
+  {
+    key: 'house_owner_photo',
+    label: "House Owner's Passport Photo",
+    label_mr: 'घरमालकाचा पासपोर्ट फोटो',
+    hints: ['House owner passport photo', 'Landlord photo', 'Passport size photo']
+  }
+];
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'silent' });
 
@@ -42,18 +64,23 @@ let activeSock = null;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
 let pairingRequested = false;
+let currentSocketGen = 0;
+let pendingPairingPhone = '';
 
 const botState = {
-  status: 'disconnected', // 'connecting' | 'qr_ready' | 'connected' | 'disconnected' | 'logged_out'
+  status: 'disconnected', // 'connecting' | 'qr_ready' | 'pairing_ready' | 'connected' | 'disconnected' | 'logged_out'
   connectedPhone: null,
+  connectedName: null,
   qrDataUrl: null,
   pairingCode: null,
   lastError: null,
   updatedAt: new Date().toISOString()
 };
 
-// Per-customer sequential queue so rapid multi-photo uploads do not race on session JSON
+// Per-customer sequential execution queue (post-debounce)
 const customerQueues = new Map();
+// Per-customer 3.5s debounce buffer
+const pendingBatches = new Map();
 
 function enqueueForCustomer(phone, taskFn) {
   const previous = customerQueues.get(phone) || Promise.resolve();
@@ -147,29 +174,127 @@ function getRemainingDocs(session) {
   return required.filter((reqDoc) => !collected.some((c) => c.doc_key === reqDoc.key));
 }
 
-function formatChecklistMessage(service, remainingDocs, lang = 'mr', isInitial = false) {
+function getEffectiveFee(session) {
+  const base = Number(session.base_fee || session.service_fee || 0);
+  const extra = Number(session.extra_fee || 0);
+  return base + extra;
+}
+
+function formatFeeSummary(session, lang = 'mr') {
+  const base = Number(session.base_fee || session.service_fee || 0);
+  const extra = Number(session.extra_fee || 0);
+  const total = base + extra;
+  if (extra > 0) {
+    return lang === 'en'
+      ? `₹${total} (Base ₹${base} + ₹${extra} Sahamati Patra / Rent Add-on)`
+      : `₹${total} (मूळ शुल्क ₹${base} + ₹${extra} सहमती पत्र / भाडे करार शुल्क)`;
+  }
+  return `₹${total}`;
+}
+
+function formatServiceTitle(service) {
+  const name = String(service.name || '').trim();
+  let mr = String(service.name_mr || '').trim();
+  if (!mr || mr.toLowerCase() === name.toLowerCase()) {
+    return `*${name}*`;
+  }
+  const parenSuffix = `(${name})`;
+  if (mr.endsWith(parenSuffix)) {
+    mr = mr.slice(0, -parenSuffix.length).trim();
+  }
+  return `*${name} (${mr})*`;
+}
+
+function numberToKeycap(num) {
+  const map = ['0️⃣', '1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣', '🔟'];
+  return map[num] || `${num}.`;
+}
+
+export function formatServiceMenuMessage(services, lang = 'mr', customIntro = '') {
   const isEn = lang === 'en';
-  const docLines = (isInitial ? service.required_docs : remainingDocs)
-    .map((d, idx) => `${idx + 1}. ${isEn ? d.label : d.label_mr}`)
+  const header = isEn
+    ? `🙏 *Abhimex Multiservices, Dhayari, Pune*\n${customIntro || 'Welcome! Which service do you need? Reply with the number or service name below:'}`
+    : `🙏 *Abhimex Multiservices, Dhayari, Pune*\n${customIntro || 'Namaskar! Aaplyala konti service havi ahe? Khaliil number kiva naav reply kara:'}`;
+
+  const items = services
+    .map((s, idx) => {
+      const numBadge = numberToKeycap(idx + 1);
+      const title = formatServiceTitle(s);
+      const duration = s.duration || s.processing_time || '7-10 working days';
+      return `${numBadge} ${title}\n   💰 Fee: ₹${s.fee} | ⏳ ${duration}`;
+    })
+    .join('\n\n');
+
+  const footer = isEn
+    ? `👉 Reply with the number (e.g. *1*) or service name to get started.`
+    : `👉 सुरू करण्यासाठी क्रमांक (उदा. *1*) किंवा सेवेचे नाव पाठवा.`;
+
+  return `${header}\n\n${items}\n\n${footer}`;
+}
+
+function formatChecklistMessage(service, session, remainingDocs, lang = 'mr', isInitial = false) {
+  const isEn = lang === 'en';
+  const docsToShow = isInitial ? session.required_docs || service.required_docs : remainingDocs;
+  const docLines = docsToShow
+    .map((d, idx) => `   ${idx + 1}. ${isEn ? d.label : d.label_mr || d.label}`)
     .join('\n');
+  const duration = service?.duration || service?.processing_time || '7-10 working days';
+  const feeText = formatFeeSummary(session, lang);
+  const title = formatServiceTitle(service);
 
   if (isEn) {
     return (
-      `✅ *${service.name}* selected!\n` +
-      `💰 *Service Fee:* ₹${service.fee}\n` +
-      `⏱️ *Est. Time:* ${service.processing_time}\n\n` +
+      `✅ ${title} selected!\n\n` +
+      `💰 *Fee:* ${feeText}\n` +
+      `⏳ *Processing Time:* ${duration}\n\n` +
       `📄 *${isInitial ? 'Required Documents' : 'Remaining Documents'}:*\n${docLines}\n\n` +
-      `Please send clear photos or PDFs of the above documents one by one here.`
+      `📸 Please send clear photos or PDFs of these documents here.`
     );
   }
 
   return (
-    `✅ *${service.name_mr}* सेवा निवडली आहे!\n` +
-    `💰 *सेवा शुल्क:* ₹${service.fee}\n` +
-    `⏱️ *अंदाजे कालावधी:* ${service.processing_time}\n\n` +
+    `✅ ${title} सेवा निवडली आहे!\n\n` +
+    `💰 *सेवा शुल्क:* ${feeText}\n` +
+    `⏳ *कालावधी:* ${duration}\n\n` +
     `📄 *${isInitial ? 'आवश्यक कागदपत्रे' : 'उर्वरित कागदपत्रे'}:*\n${docLines}\n\n` +
-    `कृपया वरील कागदपत्रांचे स्पष्ट फोटो किंवा PDF एक-एक करून येथे पाठवा.`
+    `📸 कृपया वरील कागदपत्रांचे स्पष्ट फोटो किंवा PDF येथे पाठवा.`
   );
+}
+
+/**
+ * Applies the ₹300 Sahamati Patra / Rent Agreement add-on to a customer session idempotently
+ * and appends House Owner's Aadhaar Card & Passport Photo to required_docs.
+ */
+function applyRentAddon(session) {
+  if (Number(session.extra_fee || 0) >= RENT_ADDON_FEE) {
+    return session;
+  }
+
+  const collectedKeys = new Set((session.collected_docs || []).map((c) => c.doc_key));
+  // Remove uncollected electricity bill / address_proof / supporting_proof slots since Sahamati Patra covers them
+  const baseDocs = (session.required_docs || []).filter((d) => {
+    if ((d.key === 'address_proof' || d.key === 'supporting_proof') && !collectedKeys.has(d.key)) {
+      return false;
+    }
+    return true;
+  });
+
+  const existingKeys = new Set(baseDocs.map((d) => d.key));
+  const mergedDocs = [...baseDocs];
+  for (const extraDoc of RENT_EXTRA_DOCS) {
+    if (!existingKeys.has(extraDoc.key)) {
+      mergedDocs.push(extraDoc);
+    }
+  }
+
+  const baseFee = Number(session.base_fee || session.service_fee || 0);
+  return updateSession(session.phone, {
+    base_fee: baseFee,
+    extra_fee: RENT_ADDON_FEE,
+    extra_reason: 'Sahamati Patra / Rent Agreement Add-on',
+    service_fee: baseFee + RENT_ADDON_FEE,
+    required_docs: mergedDocs
+  });
 }
 
 function mergeExtractedData(existing = {}, incoming = {}, docKey) {
@@ -186,6 +311,58 @@ function mergeExtractedData(existing = {}, incoming = {}, docKey) {
   return merged;
 }
 
+function isAskingForPaymentQr(text, textAiResult) {
+  if (textAiResult?.wants_payment_qr) return true;
+  if (textAiResult?.intent === 'STATUS_CHECK') return true;
+  return /\b(qr|scanner|bar\s*code|payment\s*link|upi|pay|link|pathva|pathav|bharaycha|send\s*qr)\b/i.test(
+    String(text || '')
+  );
+}
+
+/**
+ * Deterministic check that payment_date is today in IST (or within midnight rollover <= 4 hours).
+ */
+export function verifyPaymentDateIst(paymentDate, paymentTime = null) {
+  const todayIst = getTodayIstDate();
+  if (!paymentDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(paymentDate).trim())) {
+    return { ok: false, todayIst, reason: 'Payment date missing or unreadable on receipt' };
+  }
+
+  const cleanDate = String(paymentDate).trim();
+  if (cleanDate === todayIst) {
+    return { ok: true, todayIst };
+  }
+
+  // Allow late-night rollover across midnight IST (e.g. 23:45 yesterday submitted at 00:05 today)
+  const nowParts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(new Date());
+  const nowHour = Number(nowParts.find((p) => p.type === 'hour')?.value ?? 12);
+
+  const yesterdayIst = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date(Date.now() - 24 * 60 * 60 * 1000));
+
+  if (cleanDate === yesterdayIst && nowHour < 2 && paymentTime) {
+    const payHour = Number(String(paymentTime).split(':')[0]);
+    if (Number.isFinite(payHour) && payHour >= 22) {
+      return { ok: true, todayIst };
+    }
+  }
+
+  return {
+    ok: false,
+    todayIst,
+    reason: `Old payment date "${cleanDate}" (expected today ${todayIst})`
+  };
+}
+
 async function safeSendText(sock, jid, text, phoneForLog = null) {
   try {
     await sock.sendMessage(jid, { text });
@@ -197,24 +374,40 @@ async function safeSendText(sock, jid, text, phoneForLog = null) {
   }
 }
 
-async function sendPaymentQrPrompt(sock, jid, session) {
+async function sendPaymentQrPrompt(sock, jid, session, prefixLine = '') {
   const qrPath = await ensurePaymentQr();
   const isEn = session.preferred_lang === 'en';
-  const upiId = process.env.UPI_ID || 'abhimexmultiservices@upi';
+  const { merchantName, merchantUpi, bankDetails } = getConfiguredMerchantInfo();
+  const totalFee = getEffectiveFee(session);
+  const feeText = formatFeeSummary(session, session.preferred_lang || 'mr');
 
-  const caption = isEn
-    ? `🎉 *All required documents verified!*\n\n` +
+  const upiLine = merchantUpi
+    ? `📲 *UPI ID:* ${merchantUpi}\n`
+    : '';
+  const bankLine = bankDetails
+    ? `🏦 *Bank Details:* ${bankDetails}\n`
+    : '';
+  const primaryMerchant = merchantName.split(',')[0].trim();
+
+  const body = isEn
+    ? `${prefixLine ? '' : '🎉 *All required documents verified!*\n\n'}` +
       `📋 *Service:* ${session.service_name}\n` +
-      `💰 *Total Fee:* ₹${session.service_fee}\n` +
-      `📲 *UPI ID:* ${upiId}\n\n` +
-      `Please scan this QR code via GPay / PhonePe / Paytm and pay *₹${session.service_fee}*.\n` +
-      `After payment, *send the payment screenshot* here (showing the 12-digit UTR / UPI Ref No).`
-    : `🎉 *तुमची सर्व आवश्यक कागदपत्रे यशस्वीरित्या तपासली आहेत!*\n\n` +
+      `💰 *Total Fee:* ${feeText}\n` +
+      `🏪 *Pay To:* ${primaryMerchant}\n` +
+      upiLine +
+      bankLine +
+      `\nPlease scan this QR code via GPay / PhonePe / Paytm and pay *₹${totalFee}*.\n` +
+      `After payment, *send today's payment screenshot* here (showing Receiver Name, Date & 12-digit UTR).`
+    : `${prefixLine ? '' : '🎉 *तुमची सर्व आवश्यक कागदपत्रे यशस्वीरित्या तपासली आहेत!*\n\n'}` +
       `📋 *सेवा:* ${session.service_name}\n` +
-      `💰 *एकूण शुल्क:* ₹${session.service_fee}\n` +
-      `📲 *UPI ID:* ${upiId}\n\n` +
-      `कृपया हा QR कोड GPay / PhonePe / Paytm द्वारे स्कॅन करून *₹${session.service_fee}* भरा.\n` +
-      `पेमेंट झाल्यावर *पेमेंटचा स्क्रीनशॉट* (१२-अंकी UTR / UPI Ref No दिसणारा) येथे पाठवा.`;
+      `💰 *एकूण शुल्क:* ${feeText}\n` +
+      `🏪 *पेमेंट नाव:* ${primaryMerchant}\n` +
+      upiLine +
+      bankLine +
+      `\nकृपया हा QR कोड GPay / PhonePe / Paytm द्वारे स्कॅन करून *₹${totalFee}* भरा.\n` +
+      `पेमेंट झाल्यावर *आजच्या पेमेंटचा स्क्रीनशॉट* (नाव, तारीख व १२-अंकी UTR नंबर दिसणारा) येथे पाठवा.`;
+
+  const caption = prefixLine ? `${prefixLine}\n\n${body}` : body;
 
   try {
     const imageBuffer = fs.readFileSync(qrPath);
@@ -233,8 +426,13 @@ async function notifyOwner(sock, order) {
   const ownerJid = `${ownerPhone}@s.whatsapp.net`;
   const extracted = order.extracted_data || {};
 
+  const receiptLine = order.main_crm_receipt_no
+    ? `🧾 *CRM Receipt No:* #${order.main_crm_receipt_no}\n`
+    : '';
+
   const alertText =
     `🔔 *NEW CONFIRMED ORDER - Abhimex Multiservices*\n\n` +
+    receiptLine +
     `🆔 *Order ID:* ${order.order_id}\n` +
     `👤 *Customer:* ${order.customer_name}\n` +
     `📞 *Phone:* +${order.phone}\n` +
@@ -264,73 +462,118 @@ function buildApiErrorReply(err, lang = 'mr') {
     : '⚠️ सर्व्हर सध्या व्यस्त आहे. कृपया १ मिनिटाने पुन्हा मेसेज किंवा फोटो पाठवा.';
 }
 
-async function handleTextMessage(sock, jid, phone, text, pushName) {
-  let session = getOrCreateSession(phone, pushName);
-  logMessage(phone, 'in', 'text', text);
-  updateSession(phone, { last_message: text });
+export function isStaffPhone(phone) {
+  const sender10 = sanitizePhone(phone).slice(-10);
+  if (sender10.length !== 10) return false;
+  const staffList = String(process.env.STAFF_PHONES || '')
+    .split(',')
+    .map((p) => sanitizePhone(p).slice(-10))
+    .filter((p) => p.length === 10);
+  return staffList.includes(sender10);
+}
+
+export function formatOrderStatusReply(orders, lang = 'mr', lookupQuery = null, isStaff = false) {
+  const isEn = lang === 'en';
+  if (!orders || orders.length === 0) {
+    if (isStaff && !lookupQuery) {
+      return '🔐 *Abhimex Office CRM Lookup:*\nKrupaya customer cha *10-digit Mobile Number*, *Receipt No*, *Token No*, kiva *Customer Name* pathva.';
+    }
+    if (isStaff && lookupQuery) {
+      return `🔍 *${lookupQuery}* साठी Abhimex CRM मध्ये कोणतीही नोंद आढळली नाही.\nकृपया बरोबर *10-digit Mobile Number*, *Receipt No*, *Token No*, किंवा *Customer Name* तपासून पुन्हा पाठवा.`;
+    }
+    if (lookupQuery) {
+      return isEn
+        ? `🔍 No application found for *${lookupQuery}*.\n\nPlease double-check and send the exact *10-digit mobile number*, *Receipt No*, or *Token No* used during registration.`
+        : `🔍 *${lookupQuery}* साठी कोणतीही नोंद सापडली नाही.\n\nकृपया नोंदणी वेळी दिलेला बरोबर *१०-अंकी मोबाईल नंबर*, *Receipt No*, किंवा *Token No* पाठवा.`;
+    }
+    return isEn
+      ? `🔍 No application was found on your WhatsApp number.\n\nPlease reply with the *10-digit mobile number*, *Receipt No*, or *Token No* used during registration.`
+      : `🔍 तुमच्या WhatsApp नंबरवर कोणतीही नोंद आढळली नाही.\n\nकृपया फॉर्म भरताना दिलेला *१०-अंकी मोबाईल नंबर*, *Receipt No*, किंवा *Token No* पाठवा.`;
+  }
+
+  const blocks = orders.slice(0, 5).map((o) => {
+    const totalFee = Number(o.total_amount ?? o.amount ?? 0);
+    const paidAmt = Number(o.paid_amount ?? o.amount ?? 0);
+    const balanceDue = Number(o.balance_due ?? Math.max(0, totalFee - paidAmt));
+    const remarksText = o.remarks && String(o.remarks).trim() ? String(o.remarks).trim() : '—';
+    const rawReceipt = o.receipt_no || o.order_id || '—';
+    const receiptLabel =
+      String(rawReceipt).startsWith('#') || String(rawReceipt).startsWith('ABX-')
+        ? String(rawReceipt)
+        : `#${rawReceipt}`;
+    const tokenPart = o.token && String(o.token).trim() ? ` | 🎫 *Token:* ${String(o.token).trim()}` : '';
+    const datePart = o.date && String(o.date).trim() ? ` (${String(o.date).trim()})` : '';
+    const mobileDisplay = o.phone ? ` (${o.phone})` : '';
+
+    return (
+      `🧾 *Receipt No:* ${receiptLabel}${tokenPart}\n` +
+      `👤 *Customer:* ${o.customer_name || 'Customer'}${mobileDisplay}\n` +
+      `📄 *Service:* ${o.service_name}${datePart}\n` +
+      `📌 *Status:* ${o.status}\n` +
+      `💰 *Fee:* Total ₹${totalFee} | Paid ₹${paidAmt} | *Balance ₹${balanceDue}*\n` +
+      `📝 *Notes:* ${remarksText}`
+    );
+  });
+
+  const header = isEn
+    ? `📋 *Abhimex CRM Status (${orders.length} found):*`
+    : `📋 *अभिमेक्स CRM अर्ज स्थिती (${orders.length} नोंद आढळली):*`;
+
+  return `${header}\n\n${blocks.join('\n\n──────────\n\n')}`;
+}
+
+/**
+ * Sends a proactive WhatsApp update to the customer when admin changes order status
+ * to `Approved - Ready to Collect` or `Completed`.
+ */
+export async function sendOrderStatusNotification(order) {
+  if (!order?.phone) {
+    return { sent: false, reason: 'Order has no customer phone number' };
+  }
+  if (!activeSock || botState.status !== 'connected') {
+    return { sent: false, reason: 'WhatsApp bot is not connected' };
+  }
+
+  const cleanPhone = sanitizePhone(order.phone);
+  if (!cleanPhone) {
+    return { sent: false, reason: 'Invalid customer phone number' };
+  }
+
+  const jid = `${cleanPhone}@s.whatsapp.net`;
+  const remarksLine =
+    order.remarks && String(order.remarks).trim()
+      ? `\n📝 *शेरा / सूचना:* ${String(order.remarks).trim()}`
+      : '';
+
+  let msg;
+  if (order.status === 'Approved - Ready to Collect') {
+    msg =
+      `🎉 *अभिनंदन ${order.customer_name || ''}! तुमचे काम पूर्ण होऊन तयार आहे!*\n\n` +
+      `🆔 *Order ID:* ${order.order_id}\n` +
+      `📄 *सेवा:* ${order.service_name}\n` +
+      `📌 *स्थिती:* ${order.status}${remarksLine}\n\n` +
+      `📍 कृपया *अभिमेक्स मल्टीसर्व्हिसेस, धायरी, पुणे* येथे येऊन तुमचे कागदपत्रे / प्रमाणपत्र घेऊन जा. 🙏`;
+  } else {
+    msg =
+      `✅ *ऑर्डर अपडेट — अभिमेक्स मल्टीसर्व्हिसेस*\n\n` +
+      `🆔 *Order ID:* ${order.order_id}\n` +
+      `📄 *सेवा:* ${order.service_name}\n` +
+      `📌 *स्थिती:* ${order.status}${remarksLine}\n\n` +
+      `अभिमेक्स मल्टीसर्व्हिसेस (धायरी, पुणे) निवडल्याबद्दल धन्यवाद! 🙏`;
+  }
 
   try {
-    const aiResult = await processTextEnquiry({ message: text, session });
-    const lang = aiResult.detected_language || session.preferred_lang || 'mr';
-
-    const patch = { preferred_lang: lang };
-    if (aiResult.customer_name_if_mentioned) {
-      patch.customer_name = aiResult.customer_name_if_mentioned;
-    }
-    session = updateSession(phone, patch);
-
-    if (aiResult.intent === 'RESET_SESSION') {
-      session = resetSession(phone);
-      const resetMsg =
-        lang === 'en'
-          ? '🔄 Your current session has been reset. Tell me which service you need (e.g., Income Certificate, Domicile, PAN Card, Aadhaar Update, Driving Licence, or Rent Agreement).'
-          : '🔄 तुमची सध्याची प्रक्रिया रीसेट केली आहे. तुम्हाला कोणती सेवा हवी आहे ते सांगा (उदा. उत्पन्नाचा दाखला, रहिवासी दाखला, पॅन कार्ड, आधार अपडेट, ड्रायव्हिंग लायसन्स किंवा भाडे करार).';
-      await safeSendText(sock, jid, resetMsg, phone);
-      return;
-    }
-
-    if (aiResult.intent === 'SELECT_SERVICE' && aiResult.selected_service_id) {
-      const service = getServiceById(aiResult.selected_service_id);
-      if (service) {
-        session = updateSession(phone, {
-          state: 'SERVICE_SELECTED',
-          service_id: service.id,
-          service_name: service.name,
-          service_fee: service.fee,
-          required_docs: service.required_docs,
-          collected_docs: [],
-          extracted_data: {}
-        });
-
-        const checklistMsg = formatChecklistMessage(service, service.required_docs, lang, true);
-        await safeSendText(sock, jid, checklistMsg, phone);
-        return;
-      }
-    }
-
-    if (aiResult.intent === 'STATUS_CHECK' && session.service_id) {
-      if (session.state === 'AWAITING_PAYMENT') {
-        await sendPaymentQrPrompt(sock, jid, session);
-        return;
-      }
-      const service = getServiceById(session.service_id);
-      const remainingDocs = getRemainingDocs(session);
-      if (service && remainingDocs.length > 0) {
-        await safeSendText(sock, jid, formatChecklistMessage(service, remainingDocs, lang, false), phone);
-        return;
-      }
-    }
-
-    await safeSendText(sock, jid, aiResult.reply_message, phone);
+    await activeSock.sendMessage(jid, { text: msg });
+    logMessage(cleanPhone, 'out', 'text', msg);
+    return { sent: true };
   } catch (err) {
-    console.error(`[AI] Text processing error for ${phone}:`, err.message);
-    await safeSendText(sock, jid, buildApiErrorReply(err, session.preferred_lang), phone);
+    console.error(`[WA] Failed sending status notification to ${cleanPhone}:`, err.message);
+    return { sent: false, reason: err.message };
   }
 }
 
-async function handleMediaMessage(sock, jid, phone, rawEnvelope, unwrapped, pushName) {
-  let session = getOrCreateSession(phone, pushName);
-
+async function downloadAndSaveMedia(sock, phone, item, sessionState) {
+  const { envelope, unwrapped } = item;
   const isImage = Boolean(unwrapped.imageMessage);
   const isDoc = Boolean(unwrapped.documentMessage);
   const mimeType = isImage
@@ -344,72 +587,32 @@ async function handleMediaMessage(sock, jid, phone, rawEnvelope, unwrapped, push
     (isImage ? unwrapped.imageMessage.fileLength : unwrapped.documentMessage?.fileLength) || 0
   );
 
-  const lang = session.preferred_lang || 'mr';
-
-  // Reject non-PDF documents (e.g. docx, zip, exe) and non-image/non-pdf media cleanly
   const isSupportedImage = isImage && mimeType.startsWith('image/');
   const isSupportedPdf =
     isDoc && (mimeType === 'application/pdf' || originalName.toLowerCase().endsWith('.pdf'));
 
   if (!isSupportedImage && !isSupportedPdf) {
-    logMessage(phone, 'in', 'media_unsupported', `mime=${mimeType}`);
-    const msg =
-      lang === 'en'
-        ? '⚠️ Please send only a clear *Photo (JPG/PNG)* or *PDF file* of your document or payment screenshot.'
-        : '⚠️ कृपया फक्त स्पष्ट *फोटो (JPG/PNG)* किंवा *PDF फाईल* पाठवा.';
-    await safeSendText(sock, jid, msg, phone);
-    return;
+    return { errorType: 'UNSUPPORTED' };
   }
-
   if (fileLength > MAX_MEDIA_BYTES) {
-    const msg =
-      lang === 'en'
-        ? '⚠️ File is too large (max 20 MB). Please compress or send a clear photo under 20 MB.'
-        : '⚠️ फाईल खूप मोठी आहे (२० MB पेक्षा कमी असावी). कृपया स्पष्ट फोटो किंवा लहान PDF पाठवा.';
-    await safeSendText(sock, jid, msg, phone);
-    return;
+    return { errorType: 'TOO_LARGE' };
   }
 
-  if (session.state === 'IDLE' || !session.service_id) {
-    logMessage(phone, 'in', isSupportedPdf ? 'document' : 'image', `[IDLE_MEDIA] ${originalName || 'photo'}`);
-    const services = getServicesList();
-    const listText = services
-      .map((s, i) => `${i + 1}. *${lang === 'en' ? s.name : s.name_mr}* — ₹${s.fee}`)
-      .join('\n');
-    const msg =
-      lang === 'en'
-        ? `🙏 Welcome to *Abhimex Multiservices* (Dhayari, Pune)!\nBefore sending documents, please tell me which service you want:\n\n${listText}`
-        : `🙏 *अभिमेक्स मल्टीसर्व्हिसेस* (धायरी, पुणे) मध्ये आपले स्वागत आहे!\nकागदपत्रे पाठवण्यापूर्वी कृपया तुम्हाला कोणती सेवा हवी आहे ते सांगा:\n\n${listText}`;
-    await safeSendText(sock, jid, msg, phone);
-    return;
-  }
-
-  // Download media safely
   let buffer;
   try {
     buffer = await downloadMediaMessage(
-      rawEnvelope,
+      envelope,
       'buffer',
       {},
       { logger, reuploadRequest: sock.updateMediaMessage }
     );
   } catch (err) {
     console.error(`[WA] Media download error for ${phone}:`, err.message);
-    const msg =
-      lang === 'en'
-        ? '⚠️ Could not download that file from WhatsApp. Please resend the photo or PDF.'
-        : '⚠️ फाईल डाउनलोड करताना तांत्रिक अडचण आली. कृपया पुन्हा फोटो किंवा PDF पाठवा.';
-    await safeSendText(sock, jid, msg, phone);
-    return;
+    return { errorType: 'DOWNLOAD_FAILED' };
   }
 
   if (!buffer || buffer.length === 0) {
-    const msg =
-      lang === 'en'
-        ? '⚠️ Received an empty file. Please resend a clear photo or PDF.'
-        : '⚠️ रिकामी फाईल प्राप्त झाली. कृपया स्पष्ट फोटो किंवा PDF पुन्हा पाठवा.';
-    await safeSendText(sock, jid, msg, phone);
-    return;
+    return { errorType: 'EMPTY' };
   }
 
   const customerUploadDir = path.join(UPLOADS_DIR, phone);
@@ -420,286 +623,677 @@ async function handleMediaMessage(sock, jid, phone, rawEnvelope, unwrapped, push
   const timestamp = Date.now();
   const initialBase = originalName
     ? sanitizeFileToken(path.basename(originalName, path.extname(originalName)), 'document')
-    : session.state === 'AWAITING_PAYMENT'
+    : sessionState === 'AWAITING_PAYMENT'
       ? 'payment_receipt'
       : 'upload';
-  let fileName = `${timestamp}_${initialBase}${ext}`;
-  let filePath = path.join(customerUploadDir, fileName);
+  const fileName = `${timestamp}_${initialBase}${ext}`;
+  const filePath = path.join(customerUploadDir, fileName);
   fs.writeFileSync(filePath, buffer);
 
   logMessage(phone, 'in', isSupportedPdf ? 'document' : 'image', filePath);
 
-  // Branch 1: Payment Screenshot Verification
-  if (session.state === 'AWAITING_PAYMENT') {
-    try {
-      const paymentResult = await verifyPaymentScreenshot({
-        filePath,
-        mimeType: normalizedMime,
-        expectedAmount: session.service_fee,
-        session
-      });
-
-      const cleanUtr = paymentResult.utr_number
-        ? String(paymentResult.utr_number).replace(/\D/g, '')
-        : '';
-
-      if (!paymentResult.is_valid_upi_receipt || paymentResult.payment_status !== 'SUCCESS') {
-        await safeSendText(sock, jid, paymentResult.reply_message, phone);
-        return;
-      }
-
-      if (!paymentResult.amount_matches || Number(paymentResult.paid_amount || 0) < session.service_fee) {
-        const mismatchMsg =
-          lang === 'en'
-            ? `⚠️ Payment amount mismatch. Expected *₹${session.service_fee}*, but receipt shows *₹${paymentResult.paid_amount ?? 'unknown'}*. Please pay the full fee and send a valid screenshot.`
-            : `⚠️ पेमेंटची रक्कम जुळत नाही. *₹${session.service_fee}* अपेक्षित आहेत, पण पावतीवर *₹${paymentResult.paid_amount ?? 'अस्पष्ट'}* दिसत आहेत. कृपया पूर्ण रक्कम भरून स्क्रीनशॉट पाठवा.`;
-        await safeSendText(sock, jid, mismatchMsg, phone);
-        return;
-      }
-
-      if (cleanUtr.length !== 12) {
-        const utrMissingMsg =
-          lang === 'en'
-            ? '⚠️ Payment screenshot is missing a clear 12-digit *UTR / UPI Ref Number*. Please open transaction details in your UPI app and send a screenshot showing the 12-digit UTR.'
-            : '⚠️ स्क्रीनशॉटमध्ये १२-अंकी *UTR / UPI Ref Number* स्पष्ट दिसत नाही. कृपया पेमेंट डिटेल्स उघडून १२-अंकी UTR नंबर दिसणारा स्क्रीनशॉट पाठवा.';
-        await safeSendText(sock, jid, utrMissingMsg, phone);
-        return;
-      }
-
-      const duplicate = isUtrUsed(cleanUtr);
-      if (duplicate) {
-        const dupMsg =
-          lang === 'en'
-            ? `🚫 This UTR number (*${cleanUtr}*) has already been used for order *${duplicate.order_id}*. Duplicate receipts are not accepted. Please send a fresh payment receipt.`
-            : `🚫 हा UTR नंबर (*${cleanUtr}*) आधीच ऑर्डर *${duplicate.order_id}* साठी वापरलेला आहे. कृपया नवीन पेमेंट करून त्याचा स्क्रीनशॉट पाठवा.`;
-        await safeSendText(sock, jid, dupMsg, phone);
-        return;
-      }
-
-      // Rename receipt file clearly with UTR
-      const paymentFileName = `${timestamp}_payment_utr_${cleanUtr}${ext}`;
-      const renamedPaymentPath = path.join(customerUploadDir, paymentFileName);
-      fs.renameSync(filePath, renamedPaymentPath);
-      fileName = paymentFileName;
-      filePath = renamedPaymentPath;
-
-      const customerName =
-        session.extracted_data?.full_name || session.customer_name || pushName || `Customer ${phone}`;
-
-      const order = createCrmOrder({
-        customer_name: customerName,
-        phone,
-        service_id: session.service_id,
-        service_name: session.service_name,
-        amount: session.service_fee,
-        utr_number: cleanUtr,
-        payment_app: paymentResult.payment_app || 'UPI',
-        extracted_data: session.extracted_data || {},
-        docs_folder_path: customerUploadDir
-      });
-
-      await notifyOwner(sock, order);
-
-      const receiptMsg =
-        lang === 'en'
-          ? `✅ *Payment Verified & Order Confirmed!*\n\n` +
-            `🆔 *Order ID:* ${order.order_id}\n` +
-            `👤 *Name:* ${order.customer_name}\n` +
-            `📄 *Service:* ${order.service_name}\n` +
-            `💰 *Amount Paid:* ₹${order.amount}\n` +
-            `🔢 *UTR Number:* ${order.utr_number} (${order.payment_app})\n` +
-            `📌 *Status:* ${order.status}\n\n` +
-            `Our team at *Abhimex Multiservices (Dhayari, Pune)* has received your documents and will begin processing immediately.\n` +
-            `Your session is now closed — message anytime to apply for another service! 🙏`
-          : `✅ *पेमेंट यशस्वीरित्या तपासले आणि ऑर्डर कन्फर्म झाली आहे!*\n\n` +
-            `🆔 *ऑर्डर आयडी:* ${order.order_id}\n` +
-            `👤 *नाव:* ${order.customer_name}\n` +
-            `📄 *सेवा:* ${order.service_name}\n` +
-            `💰 *भरलेले शुल्क:* ₹${order.amount}\n` +
-            `🔢 *UTR नंबर:* ${order.utr_number} (${order.payment_app})\n` +
-            `📌 *स्थिती:* ${order.status}\n\n` +
-            `*अभिमेक्स मल्टीसर्व्हिसेस (धायरी, पुणे)* कडे तुमची कागदपत्रे पोहोचली आहेत. लवकरच फॉर्मची प्रक्रिया सुरू केली जाईल.\n` +
-            `नवीन सेवेसाठी तुम्ही कधीही पुन्हा मेसेज करू शकता! 🙏`;
-
-      await safeSendText(sock, jid, receiptMsg, phone);
-      return;
-    } catch (err) {
-      console.error(`[AI] Payment verification error for ${phone}:`, err.message);
-      await safeSendText(sock, jid, buildApiErrorReply(err, lang), phone);
-      return;
-    }
-  }
-
-  // Branch 2: Document Collection & Vision Verification
-  const service = getServiceById(session.service_id);
-  const remainingDocs = getRemainingDocs(session);
-
-  try {
-    const docResult = await verifyUploadedDocument({
-      filePath,
-      mimeType: normalizedMime,
-      caption,
-      session,
-      remainingDocs
-    });
-
-    // Rename file cleanly to include detected doc type if original was generic
-    if (!originalName) {
-      const typeSlug = sanitizeFileToken(
-        docResult.matched_doc_key || docResult.detected_doc_type,
-        'document'
-      );
-      const renamedName = `${timestamp}_${typeSlug}${ext}`;
-      const renamedPath = path.join(customerUploadDir, renamedName);
-      fs.renameSync(filePath, renamedPath);
-      fileName = renamedName;
-      filePath = renamedPath;
-    }
-
-    if (docResult.is_payment_screenshot && remainingDocs.length > 0) {
-      addCollectedDocument({
-        phone,
-        service_id: session.service_id,
-        doc_key: null,
-        detected_doc_type: docResult.detected_doc_type || 'Payment Screenshot (Early)',
-        file_name: fileName,
-        file_path: filePath,
-        mime_type: normalizedMime,
-        is_clear: docResult.is_clear,
-        is_valid: false,
-        rejection_reason: 'Sent payment screenshot before completing required documents',
-        extracted_data: {}
-      });
-
-      const warnMsg =
-        lang === 'en'
-          ? `ℹ️ Please complete uploading the remaining required documents first before paying:\n\n` +
-            remainingDocs.map((d, i) => `${i + 1}. ${d.label}`).join('\n')
-          : `ℹ️ कृपया पेमेंट करण्यापूर्वी उर्वरित आवश्यक कागदपत्रे पाठवा:\n\n` +
-            remainingDocs.map((d, i) => `${i + 1}. ${d.label_mr}`).join('\n');
-      await safeSendText(sock, jid, warnMsg, phone);
-      return;
-    }
-
-    if (!docResult.is_clear) {
-      addCollectedDocument({
-        phone,
-        service_id: session.service_id,
-        doc_key: null,
-        detected_doc_type: docResult.detected_doc_type || 'Unclear Document',
-        file_name: fileName,
-        file_path: filePath,
-        mime_type: normalizedMime,
-        is_clear: false,
-        is_valid: false,
-        rejection_reason: docResult.quality_issue || 'Blurry or cropped image',
-        extracted_data: docResult.extracted_fields || {}
-      });
-
-      await safeSendText(sock, jid, docResult.reply_message, phone);
-      return;
-    }
-
-    const validKey = remainingDocs.find((d) => d.key === docResult.matched_doc_key)?.key || null;
-    if (!validKey) {
-      addCollectedDocument({
-        phone,
-        service_id: session.service_id,
-        doc_key: null,
-        detected_doc_type: docResult.detected_doc_type || 'Unmatched Document',
-        file_name: fileName,
-        file_path: filePath,
-        mime_type: normalizedMime,
-        is_clear: true,
-        is_valid: false,
-        rejection_reason: 'Does not match any remaining required document',
-        extracted_data: docResult.extracted_fields || {}
-      });
-
-      const unmatchedMsg =
-        lang === 'en'
-          ? `⚠️ This looks like *${docResult.detected_doc_type}*, which doesn't match the remaining required documents for *${session.service_name}*.\n\n` +
-            `*Still needed:*\n` +
-            remainingDocs.map((d, i) => `${i + 1}. ${d.label}`).join('\n')
-          : `⚠️ हे कागदपत्र *${docResult.detected_doc_type}* दिसत आहे, जे *${session.service_name}* साठी लागणाऱ्या उर्वरित कागदपत्रांशी जुळत नाही.\n\n` +
-            `*आवश्यक उर्वरित कागदपत्रे:*\n` +
-            remainingDocs.map((d, i) => `${i + 1}. ${d.label_mr}`).join('\n');
-      await safeSendText(sock, jid, unmatchedMsg, phone);
-      return;
-    }
-
-    // Valid & matched document!
-    addCollectedDocument({
-      phone,
-      service_id: session.service_id,
-      doc_key: validKey,
-      detected_doc_type: docResult.detected_doc_type,
-      file_name: fileName,
-      file_path: filePath,
-      mime_type: normalizedMime,
-      is_clear: true,
-      is_valid: true,
-      rejection_reason: null,
-      extracted_data: docResult.extracted_fields || {}
-    });
-
-    const matchedReq = remainingDocs.find((d) => d.key === validKey);
-    const updatedCollected = [
-      ...(session.collected_docs || []),
-      {
-        doc_key: validKey,
-        label: matchedReq?.label || docResult.detected_doc_type,
-        detected_doc_type: docResult.detected_doc_type,
-        file_name: fileName,
-        file_path: filePath,
-        verified_at: new Date().toISOString()
-      }
-    ];
-
-    const updatedExtracted = mergeExtractedData(
-      session.extracted_data,
-      docResult.extracted_fields || {},
-      validKey
-    );
-
-    const nextRemaining = (session.required_docs || []).filter(
-      (reqDoc) => !updatedCollected.some((c) => c.doc_key === reqDoc.key)
-    );
-
-    const nextCustomerName = updatedExtracted.full_name || session.customer_name || pushName;
-
-    session = updateSession(phone, {
-      state: nextRemaining.length === 0 ? 'AWAITING_PAYMENT' : 'COLLECTING_DOCS',
-      customer_name: nextCustomerName,
-      collected_docs: updatedCollected,
-      extracted_data: updatedExtracted
-    });
-
-    if (nextRemaining.length > 0 && service) {
-      const nextList = nextRemaining
-        .map((d, i) => `${i + 1}. ${lang === 'en' ? d.label : d.label_mr}`)
-        .join('\n');
-      const ackMsg =
-        lang === 'en'
-          ? `✅ *${matchedReq?.label || docResult.detected_doc_type}* verified!\n\n📄 *Remaining Documents:*\n${nextList}\n\nPlease send the next document.`
-          : `✅ *${matchedReq?.label_mr || docResult.detected_doc_type}* तपासले आहे!\n\n📄 *उर्वरित कागदपत्रे:*\n${nextList}\n\nकृपया पुढील कागदपत्र पाठवा.`;
-      await safeSendText(sock, jid, ackMsg, phone);
-    } else {
-      await sendPaymentQrPrompt(sock, jid, session);
-    }
-  } catch (err) {
-    console.error(`[AI] Document verification error for ${phone}:`, err.message);
-    await safeSendText(sock, jid, buildApiErrorReply(err, lang), phone);
-  }
+  return {
+    ok: true,
+    filePath,
+    fileName,
+    originalName,
+    caption,
+    normalizedMime,
+    ext,
+    timestamp,
+    customerUploadDir
+  };
 }
 
-async function handleIncomingMessage(sock, envelope) {
+/**
+ * Verifies a single uploaded payment receipt with strict amount, receiver name/UPI, today's date, and UTR uniqueness.
+ */
+async function processPaymentReceiptFile(sock, jid, phone, session, saved, pushName) {
+  const lang = session.preferred_lang || 'mr';
+  const expectedFee = getEffectiveFee(session);
+
+  const paymentResult = await verifyPaymentScreenshot({
+    filePath: saved.filePath,
+    mimeType: saved.normalizedMime,
+    expectedAmount: expectedFee,
+    session
+  });
+
+  if (!paymentResult.is_valid_upi_receipt || paymentResult.payment_status !== 'SUCCESS') {
+    return { ok: false, message: paymentResult.reply_message };
+  }
+
+  // 1. Strict Receiver Name & UPI ID check
+  const receiverCheck = verifyMerchantReceiver(paymentResult.receiver_name, paymentResult.receiver_upi);
+  if (!receiverCheck.ok) {
+    const allowedDisplay = process.env.MERCHANT_NAME || 'Abhimex Multiservices / Gaikwad Abhishek';
+    const msg =
+      lang === 'en'
+        ? `🚫 *Wrong Payment Account Detected!*\n` +
+          `Receipt shows payment to: *${paymentResult.receiver_name || paymentResult.receiver_upi || 'Unknown'}*.\n` +
+          `Please pay strictly to *${allowedDisplay}* and send the correct screenshot.`
+        : `🚫 *चुकीच्या खात्यावर पेमेंट केलेले दिसत आहे!*\n` +
+          `पावतीवर नाव: *${paymentResult.receiver_name || paymentResult.receiver_upi || 'अस्पष्ट'}* दिसत आहे.\n` +
+          `कृपया फक्त *${allowedDisplay}* यांच्या QR कोडवरच पेमेंट करून स्क्रीनशॉट पाठवा.`;
+    return { ok: false, message: msg };
+  }
+
+  // 2. Strict Today's Date / <24h check
+  const dateCheck = verifyPaymentDateIst(paymentResult.payment_date, paymentResult.payment_time);
+  if (!dateCheck.ok) {
+    const msg =
+      lang === 'en'
+        ? `🚫 *Old or Missing Payment Date!*\n` +
+          `Receipt date: *${paymentResult.payment_date || 'Not visible'}*. Only today's (*${dateCheck.todayIst}*) payment screenshot is accepted.`
+        : `🚫 *जुना किंवा तारीख नसलेला स्क्रीनशॉट!*\n` +
+          `पावतीवरील तारीख: *${paymentResult.payment_date || 'दिसत नाही'}*. कृपया फक्त आजच्या (*${dateCheck.todayIst}*) पेमेंटचा पूर्ण स्क्रीनशॉट पाठवा.`;
+    return { ok: false, message: msg };
+  }
+
+  // 3. Amount check (base_fee + extra_fee)
+  if (!paymentResult.amount_matches || Number(paymentResult.paid_amount || 0) < expectedFee) {
+    const msg =
+      lang === 'en'
+        ? `⚠️ Payment amount mismatch. Required fee is *₹${expectedFee}*, but receipt shows *₹${paymentResult.paid_amount ?? 'unknown'}*.`
+        : `⚠️ पेमेंटची रक्कम अपुरी आहे. एकूण शुल्क *₹${expectedFee}* आहे, पण पावतीवर *₹${paymentResult.paid_amount ?? 'अस्पष्ट'}* दिसत आहेत.`;
+    return { ok: false, message: msg };
+  }
+
+  // 4. 12-digit UTR & duplicate check
+  const cleanUtr = paymentResult.utr_number ? String(paymentResult.utr_number).replace(/\D/g, '') : '';
+  if (cleanUtr.length !== 12) {
+    const msg =
+      lang === 'en'
+        ? '⚠️ Payment screenshot is missing a clear 12-digit *UTR / UPI Ref Number*. Please open transaction details and send the screenshot showing the 12-digit UTR.'
+        : '⚠️ स्क्रीनशॉटमध्ये १२-अंकी *UTR / UPI Ref Number* स्पष्ट दिसत नाही. कृपया पेमेंट डिटेल्स उघडून १२-अंकी UTR नंबर दिसणारा स्क्रीनशॉट पाठवा.';
+    return { ok: false, message: msg };
+  }
+
+  const duplicate = isUtrUsed(cleanUtr);
+  if (duplicate) {
+    const msg =
+      lang === 'en'
+        ? `🚫 This UTR number (*${cleanUtr}*) was already used for order *${duplicate.order_id}*. Please send a fresh payment receipt.`
+        : `🚫 हा UTR नंबर (*${cleanUtr}*) आधीच ऑर्डर *${duplicate.order_id}* साठी वापरलेला आहे. कृपया नवीन पेमेंट करून स्क्रीनशॉट पाठवा.`;
+    return { ok: false, message: msg };
+  }
+
+  // All payment checks passed — create CRM order & notify owner!
+  const paymentFileName = `${saved.timestamp}_payment_utr_${cleanUtr}${saved.ext}`;
+  const renamedPaymentPath = path.join(saved.customerUploadDir, paymentFileName);
+  fs.renameSync(saved.filePath, renamedPaymentPath);
+
+  const customerName =
+    session.extracted_data?.full_name || session.customer_name || pushName || 'WhatsApp Customer';
+  const baseFee = Number(session.base_fee || expectedFee);
+  const extraFee = Number(session.extra_fee || 0);
+  const paidAmt = Number(paymentResult.paid_amount ?? expectedFee);
+
+  const order = createCrmOrder({
+    customer_name: customerName,
+    phone,
+    service_id: session.service_id,
+    service_name: session.service_name,
+    amount: expectedFee,
+    base_fee: baseFee,
+    extra_fee: extraFee,
+    extra_reason: session.extra_reason || null,
+    paid_amount: paidAmt,
+    utr_number: cleanUtr,
+    payment_app: paymentResult.payment_app || 'UPI',
+    extracted_data: session.extracted_data || {},
+    docs_folder_path: saved.customerUploadDir
+  });
+
+  await notifyOwner(sock, order);
+
+  const crmReceiptLineEn = order.main_crm_receipt_no
+    ? `🧾 *CRM Receipt No:* #${order.main_crm_receipt_no}\n`
+    : '';
+  const crmReceiptLineMr = order.main_crm_receipt_no
+    ? `🧾 *CRM पावती क्रमांक:* #${order.main_crm_receipt_no}\n`
+    : '';
+
+  const receiptMsg =
+    lang === 'en'
+      ? `✅ *Payment Verified & Order Confirmed!*\n\n` +
+        crmReceiptLineEn +
+        `🆔 *Order ID:* ${order.order_id}\n` +
+        `👤 *Name:* ${order.customer_name}\n` +
+        `📄 *Service:* ${order.service_name}\n` +
+        `💰 *Amount Paid:* ₹${order.amount}\n` +
+        `🔢 *UTR Number:* ${order.utr_number} (${order.payment_app})\n` +
+        `📌 *Status:* ${order.status}\n\n` +
+        `Our team at *Abhimex Multiservices (Dhayari, Pune)* has received your documents and will begin processing immediately.\n` +
+        `Your session is now closed — message anytime to apply for another service! 🙏`
+      : `✅ *पेमेंट यशस्वीरित्या तपासले आणि ऑर्डर कन्फर्म झाली आहे!*\n\n` +
+        crmReceiptLineMr +
+        `🆔 *ऑर्डर आयडी:* ${order.order_id}\n` +
+        `👤 *नाव:* ${order.customer_name}\n` +
+        `📄 *सेवा:* ${order.service_name}\n` +
+        `💰 *भरलेले शुल्क:* ₹${order.amount}\n` +
+        `🔢 *UTR नंबर:* ${order.utr_number} (${order.payment_app})\n` +
+        `📌 *स्थिती:* ${order.status}\n\n` +
+        `*अभिमेक्स मल्टीसर्व्हिसेस (धायरी, पुणे)* कडे तुमची कागदपत्रे पोहोचली आहेत. लवकरच फॉर्मची प्रक्रिया सुरू केली जाईल.\n` +
+        `नवीन सेवेसाठी तुम्ही कधीही पुन्हा मेसेज करू शकता! 🙏`;
+
+  await safeSendText(sock, jid, receiptMsg, phone);
+  return { ok: true, order };
+}
+
+/**
+ * Processes a debounced 3.5s batch of messages (text, images, PDFs) for one customer,
+ * sending at most ONE consolidated reply for the entire batch.
+ */
+export async function processCustomerBatch(sock, jid, phone, items, pushName) {
+  let session = getOrCreateSession(phone, pushName);
+
+  const textParts = items.filter((i) => i.text).map((i) => i.text);
+  const mediaItems = items.filter((i) => i.hasMedia);
+  const unsupportedCount = items.filter((i) => i.isUnsupportedMedia).length;
+  const combinedText = textParts.join('\n').trim();
+
+  // Step 1: Process text first (if any) to update language, service selection, or rent add-on
+  let textAiResult = null;
+  if (combinedText) {
+    logMessage(phone, 'in', 'text', combinedText);
+    session = updateSession(phone, { last_message: combinedText });
+
+    // Fast deterministic handling for numeric menu selection (e.g. "1", "2") when IDLE
+    if ((session.state === 'IDLE' || !session.service_id) && /^\d{1,2}$/.test(combinedText)) {
+      const activeServices = getServicesList({ includeInactive: false });
+      const idx = Number(combinedText) - 1;
+      if (idx >= 0 && idx < activeServices.length) {
+        const picked = activeServices[idx];
+        session = updateSession(phone, {
+          state: 'SERVICE_SELECTED',
+          service_id: picked.service_key,
+          service_name: picked.name,
+          base_fee: picked.fee,
+          extra_fee: 0,
+          extra_reason: null,
+          service_fee: picked.fee,
+          required_docs: picked.required_docs,
+          collected_docs: [],
+          extracted_data: {}
+        });
+        if (mediaItems.length === 0) {
+          await safeSendText(
+            sock,
+            jid,
+            formatChecklistMessage(picked, session, session.required_docs, session.preferred_lang || 'mr', true),
+            phone
+          );
+          return;
+        }
+      }
+    }
+
+    // Fast deterministic QR resend when already AWAITING_PAYMENT and customer asks for QR/UPI/payment link
+    if (session.state === 'AWAITING_PAYMENT' && mediaItems.length === 0 && isAskingForPaymentQr(combinedText, null)) {
+      await sendPaymentQrPrompt(sock, jid, session);
+      return;
+    }
+
+    const staffSender = isStaffPhone(phone);
+
+    // Follow-up Office CRM Lookup mode: staff replied after "Status check" prompt with mobile/name/receipt/token
+    if (staffSender && session.awaiting_staff_lookup && mediaItems.length === 0) {
+      session = updateSession(phone, { awaiting_staff_lookup: false });
+      if (/^(cancel|exit|reset|band kara|नको)$/i.test(combinedText)) {
+        await safeSendText(sock, jid, '✅ Office CRM lookup closed.', phone);
+        return;
+      }
+      const orders = await getOrdersByPhoneOrQuery(combinedText, null);
+      await safeSendText(
+        sock,
+        jid,
+        formatOrderStatusReply(orders, session.preferred_lang || 'mr', combinedText, true),
+        phone
+      );
+      return;
+    }
+
+    // Fast deterministic status lookup if customer sends a bare Order ID (ABX-...)
+    // or if staff in IDLE sends a bare 10/12-digit phone or Receipt No (#1005 / 1005)
+    if (
+      mediaItems.length === 0 &&
+      (/^ABX-\d{6,10}-\d{3,6}$/i.test(combinedText) ||
+        (staffSender &&
+          session.state === 'IDLE' &&
+          (/^\d{10,12}$/.test(combinedText.replace(/\s+/g, '')) || /^#?\d{3,6}$/.test(combinedText))))
+    ) {
+      const cleanQuery = combinedText.replace(/\s+/g, '');
+      const orders = await getOrdersByPhoneOrQuery(cleanQuery, null);
+      await safeSendText(
+        sock,
+        jid,
+        formatOrderStatusReply(orders, session.preferred_lang || 'mr', cleanQuery, staffSender),
+        phone
+      );
+      return;
+    }
+
+    try {
+      textAiResult = await processTextEnquiry({ message: combinedText, session, isStaff: staffSender });
+      const lang = textAiResult.detected_language || session.preferred_lang || 'mr';
+      const patch = { preferred_lang: lang };
+      if (textAiResult.customer_name_if_mentioned) {
+        patch.customer_name = textAiResult.customer_name_if_mentioned;
+      }
+      session = updateSession(phone, patch);
+
+      if (textAiResult.intent === 'RESET_SESSION') {
+        session = resetSession(phone);
+        if (mediaItems.length === 0) {
+          const resetMsg =
+            lang === 'en'
+              ? '🔄 Your current session has been reset. Tell me which service you need!'
+              : '🔄 तुमची सध्याची प्रक्रिया रीसेट केली आहे. तुम्हाला कोणती सेवा हवी आहे ते सांगा!';
+          await safeSendText(sock, jid, resetMsg, phone);
+          return;
+        }
+      }
+
+      if (textAiResult.intent === 'SELECT_SERVICE' && textAiResult.selected_service_id) {
+        const service = getServiceById(textAiResult.selected_service_id);
+        if (service) {
+          session = updateSession(phone, {
+            state: 'SERVICE_SELECTED',
+            service_id: service.service_key,
+            service_name: service.name,
+            base_fee: service.fee,
+            extra_fee: 0,
+            extra_reason: null,
+            service_fee: service.fee,
+            required_docs: service.required_docs,
+            collected_docs: [],
+            extracted_data: {}
+          });
+        }
+      }
+
+      // Dynamic ₹300 Sahamati Patra / Rent Agreement Add-on
+      if (textAiResult.needs_rent_addon && session.service_id) {
+        const prevExtra = Number(session.extra_fee || 0);
+        session = applyRentAddon(session);
+        if (prevExtra === 0 && mediaItems.length === 0) {
+          const service = getServiceById(session.service_id);
+          const remainingDocs = getRemainingDocs(session);
+          const addonHeader =
+            lang === 'en'
+              ? `🏠 *Rent / Missing Address Proof Add-on Applied:*\nAbhimex Multiservices will prepare a *Sahamati Patra / Rent Agreement* for *+₹${RENT_ADDON_FEE}*.\n`
+              : `🏠 *भाडेकरार / सहमती पत्र सेवा जोडली आहे:*\nतुमच्याकडे लाईट बिल किंवा पत्त्याचा पुरावा नसल्यामुळे अभिमेक्स मल्टीसर्व्हिसेस *सहमती पत्र / भाडे करार* तयार करून देईल (अतिरिक्त शुल्क *+₹${RENT_ADDON_FEE}*).\n`;
+          const checklist = service
+            ? formatChecklistMessage(service, session, remainingDocs, lang, false)
+            : '';
+          await safeSendText(sock, jid, `${addonHeader}\n${checklist}`.trim(), phone);
+          return;
+        }
+      }
+
+      // Pure text-only flow (no media in this 3.5s batch)
+      if (mediaItems.length === 0) {
+        if (session.state === 'AWAITING_PAYMENT' && isAskingForPaymentQr(combinedText, textAiResult)) {
+          await sendPaymentQrPrompt(sock, jid, session);
+          return;
+        }
+
+        if (textAiResult.intent === 'CHECK_STATUS') {
+          const explicitQuery = textAiResult.lookup_query ? String(textAiResult.lookup_query).trim() : '';
+
+          if (staffSender) {
+            if (!explicitQuery) {
+              session = updateSession(phone, { awaiting_staff_lookup: true });
+              await safeSendText(sock, jid, formatOrderStatusReply([], lang, null, true), phone);
+              return;
+            }
+            session = updateSession(phone, { awaiting_staff_lookup: false });
+            const orders = await getOrdersByPhoneOrQuery(explicitQuery, null);
+            await safeSendText(
+              sock,
+              jid,
+              formatOrderStatusReply(orders, lang, explicitQuery, true),
+              phone
+            );
+            return;
+          }
+
+          const orders = await getOrdersByPhoneOrQuery(explicitQuery, explicitQuery ? null : phone);
+          await safeSendText(
+            sock,
+            jid,
+            formatOrderStatusReply(orders, lang, explicitQuery || null, false),
+            phone
+          );
+          return;
+        }
+
+        if (textAiResult.intent === 'GREETING_OR_INFO' && session.state === 'IDLE') {
+          const activeServices = getServicesList({ includeInactive: false });
+          await safeSendText(sock, jid, formatServiceMenuMessage(activeServices, lang), phone);
+          return;
+        }
+
+        if (textAiResult.intent === 'SELECT_SERVICE' && session.service_id) {
+          const service = getServiceById(session.service_id);
+          if (service) {
+            await safeSendText(
+              sock,
+              jid,
+              formatChecklistMessage(service, session, session.required_docs, lang, true),
+              phone
+            );
+            return;
+          }
+        }
+
+        if (textAiResult.intent === 'STATUS_CHECK' && session.service_id) {
+          if (session.state === 'AWAITING_PAYMENT') {
+            await sendPaymentQrPrompt(sock, jid, session);
+            return;
+          }
+          const service = getServiceById(session.service_id);
+          const remainingDocs = getRemainingDocs(session);
+          if (service && remainingDocs.length > 0) {
+            await safeSendText(
+              sock,
+              jid,
+              formatChecklistMessage(service, session, remainingDocs, lang, false),
+              phone
+            );
+            return;
+          }
+        }
+
+        await safeSendText(sock, jid, textAiResult.reply_message, phone);
+        return;
+      }
+    } catch (err) {
+      console.error(`[AI] Text processing error for ${phone}:`, err.message);
+      if (mediaItems.length === 0) {
+        await safeSendText(sock, jid, buildApiErrorReply(err, session.preferred_lang), phone);
+        return;
+      }
+    }
+  }
+
+  // Handle pure unsupported media batch (voice/video/sticker only)
+  if (mediaItems.length === 0 && unsupportedCount > 0) {
+    const msg =
+      session.preferred_lang === 'en'
+        ? '🙏 Please send text messages or clear *Document Photos / PDFs* (voice notes, videos, and stickers cannot be processed).'
+        : '🙏 कृपया फक्त टेक्स्ट मेसेज किंवा स्पष्ट *कागदपत्रांचे फोटो / PDF* पाठवा (ऑडिओ, व्हिडिओ किंवा स्टिकर्स तपासता येत नाहीत).';
+    await safeSendText(sock, jid, msg, phone);
+    return;
+  }
+
+  if (mediaItems.length === 0) return;
+
+  const lang = session.preferred_lang || 'mr';
+
+  // Step 2: If still IDLE (no service selected yet), send ONE structured service menu reply
+  if (session.state === 'IDLE' || !session.service_id) {
+    const services = getServicesList({ includeInactive: false });
+    const intro =
+      lang === 'en'
+        ? 'Before sending documents, please reply with the number or name of the service you need:'
+        : 'कागदपत्रे पाठवण्यापूर्वी कृपया तुम्हाला कोणती सेवा हवी आहे त्याचा क्रमांक किंवा नाव पाठवा:';
+    await safeSendText(sock, jid, formatServiceMenuMessage(services, lang, intro), phone);
+    return;
+  }
+
+  // Step 3: Payment verification batch (auto-resend payment_qr.png on any rejection!)
+  if (session.state === 'AWAITING_PAYMENT') {
+    const rejections = [];
+    for (const item of mediaItems) {
+      const saved = await downloadAndSaveMedia(sock, phone, item, session.state);
+      if (!saved.ok) {
+        rejections.push(
+          lang === 'en'
+            ? '⚠️ Unsupported or unreadable file. Please send a clear payment screenshot (JPG/PNG/PDF).'
+            : '⚠️ अयोग्य फाईल. कृपया पेमेंटचा स्पष्ट स्क्रीनशॉट (JPG/PNG/PDF) पाठवा.'
+        );
+        continue;
+      }
+      try {
+        const res = await processPaymentReceiptFile(sock, jid, phone, session, saved, pushName);
+        if (res.ok) return; // Receipt verified & order confirmed!
+        rejections.push(res.message);
+      } catch (err) {
+        console.error(`[AI] Payment verification error for ${phone}:`, err.message);
+        await safeSendText(sock, jid, buildApiErrorReply(err, lang), phone);
+        return;
+      }
+    }
+
+    if (rejections.length > 0) {
+      await sendPaymentQrPrompt(sock, jid, session, rejections[rejections.length - 1]);
+    }
+    return;
+  }
+
+  // Step 4: Document collection batch (process all uploaded images/PDFs in this 3.5s burst, send ONE consolidated reply)
+  const service = getServiceById(session.service_id, { includeInactive: true });
+  const acceptedSummary = [];
+  const rejectedSummary = [];
+  let earlyPaymentFlag = false;
+  let apiErrorOccurred = null;
+
+  for (const item of mediaItems) {
+    const saved = await downloadAndSaveMedia(sock, phone, item, session.state);
+    if (!saved.ok) {
+      rejectedSummary.push(
+        lang === 'en'
+          ? `File skipped (${saved.errorType === 'TOO_LARGE' ? 'exceeds 20 MB' : 'only JPG/PNG/PDF allowed'})`
+          : `फाईल नाकारली (${saved.errorType === 'TOO_LARGE' ? '२० MB पेक्षा मोठी' : 'फक्त फोटो किंवा PDF पाठवा'})`
+      );
+      continue;
+    }
+
+    const remainingDocs = getRemainingDocs(session);
+    if (remainingDocs.length === 0) break;
+
+    try {
+      const docResult = await verifyUploadedDocument({
+        filePath: saved.filePath,
+        mimeType: saved.normalizedMime,
+        caption: saved.caption,
+        session,
+        remainingDocs
+      });
+
+      let finalFileName = saved.fileName;
+      let finalFilePath = saved.filePath;
+      if (!saved.originalName) {
+        const typeSlug = sanitizeFileToken(
+          docResult.matched_doc_key || docResult.detected_doc_type,
+          'document'
+        );
+        finalFileName = `${saved.timestamp}_${typeSlug}${saved.ext}`;
+        finalFilePath = path.join(saved.customerUploadDir, finalFileName);
+        fs.renameSync(saved.filePath, finalFilePath);
+      }
+
+      if (docResult.is_payment_screenshot) {
+        earlyPaymentFlag = true;
+        addCollectedDocument({
+          phone,
+          service_id: session.service_id,
+          doc_key: null,
+          detected_doc_type: docResult.detected_doc_type || 'Payment Screenshot (Early)',
+          file_name: finalFileName,
+          file_path: finalFilePath,
+          mime_type: saved.normalizedMime,
+          is_clear: docResult.is_clear,
+          is_valid: false,
+          rejection_reason: 'Sent payment screenshot before completing required documents',
+          extracted_data: {}
+        });
+        continue;
+      }
+
+      if (!docResult.is_clear) {
+        addCollectedDocument({
+          phone,
+          service_id: session.service_id,
+          doc_key: null,
+          detected_doc_type: docResult.detected_doc_type || 'Unclear Document',
+          file_name: finalFileName,
+          file_path: finalFilePath,
+          mime_type: saved.normalizedMime,
+          is_clear: false,
+          is_valid: false,
+          rejection_reason: docResult.quality_issue || 'Blurry or cropped image',
+          extracted_data: docResult.extracted_fields || {}
+        });
+        rejectedSummary.push(
+          lang === 'en'
+            ? `${docResult.detected_doc_type || 'Image'}: unclear/cropped (${docResult.quality_issue || 'please resend clear photo'})`
+            : `${docResult.detected_doc_type || 'फोटो'}: अस्पष्ट आहे (${docResult.quality_issue || 'कृपया स्पष्ट फोटो पाठवा'})`
+        );
+        continue;
+      }
+
+      const validKey = remainingDocs.find((d) => d.key === docResult.matched_doc_key)?.key || null;
+      if (!validKey) {
+        addCollectedDocument({
+          phone,
+          service_id: session.service_id,
+          doc_key: null,
+          detected_doc_type: docResult.detected_doc_type || 'Unmatched Document',
+          file_name: finalFileName,
+          file_path: finalFilePath,
+          mime_type: saved.normalizedMime,
+          is_clear: true,
+          is_valid: false,
+          rejection_reason: 'Does not match remaining required documents',
+          extracted_data: docResult.extracted_fields || {}
+        });
+        rejectedSummary.push(
+          lang === 'en'
+            ? `${docResult.detected_doc_type}: not needed for ${session.service_name}`
+            : `${docResult.detected_doc_type}: ${session.service_name} साठी आवश्यक यादीशी जुळत नाही`
+        );
+        continue;
+      }
+
+      // Accepted & verified!
+      addCollectedDocument({
+        phone,
+        service_id: session.service_id,
+        doc_key: validKey,
+        detected_doc_type: docResult.detected_doc_type,
+        file_name: finalFileName,
+        file_path: finalFilePath,
+        mime_type: saved.normalizedMime,
+        is_clear: true,
+        is_valid: true,
+        rejection_reason: null,
+        extracted_data: docResult.extracted_fields || {}
+      });
+
+      const matchedReq = remainingDocs.find((d) => d.key === validKey);
+      const updatedCollected = [
+        ...(session.collected_docs || []),
+        {
+          doc_key: validKey,
+          label: matchedReq?.label || docResult.detected_doc_type,
+          detected_doc_type: docResult.detected_doc_type,
+          file_name: finalFileName,
+          file_path: finalFilePath,
+          verified_at: new Date().toISOString()
+        }
+      ];
+
+      const updatedExtracted = mergeExtractedData(
+        session.extracted_data,
+        docResult.extracted_fields || {},
+        validKey
+      );
+      const nextRemaining = (session.required_docs || []).filter(
+        (reqDoc) => !updatedCollected.some((c) => c.doc_key === reqDoc.key)
+      );
+
+      session = updateSession(phone, {
+        state: nextRemaining.length === 0 ? 'AWAITING_PAYMENT' : 'COLLECTING_DOCS',
+        customer_name: updatedExtracted.full_name || session.customer_name || pushName,
+        collected_docs: updatedCollected,
+        extracted_data: updatedExtracted
+      });
+
+      acceptedSummary.push(lang === 'en' ? matchedReq?.label : matchedReq?.label_mr || matchedReq?.label);
+    } catch (err) {
+      console.error(`[AI] Document verification error for ${phone}:`, err.message);
+      apiErrorOccurred = err;
+      break;
+    }
+  }
+
+  if (apiErrorOccurred && acceptedSummary.length === 0 && rejectedSummary.length === 0) {
+    await safeSendText(sock, jid, buildApiErrorReply(apiErrorOccurred, lang), phone);
+    return;
+  }
+
+  const finalRemaining = getRemainingDocs(session);
+
+  // If all required documents are now verified, send Payment QR in ONE message
+  if (finalRemaining.length === 0) {
+    const prefix =
+      acceptedSummary.length > 0
+        ? (lang === 'en'
+            ? `✅ Verified: ${acceptedSummary.join(', ')}`
+            : `✅ तपासलेली कागदपत्रे: ${acceptedSummary.join(', ')}`)
+        : '';
+    await sendPaymentQrPrompt(sock, jid, session, prefix);
+    return;
+  }
+
+  // Otherwise build ONE consolidated status reply for the entire batch
+  const parts = [];
+  if (acceptedSummary.length > 0) {
+    parts.push(
+      lang === 'en'
+        ? `✅ *Verified Documents:*\n${acceptedSummary.map((x) => `• ${x}`).join('\n')}`
+        : `✅ *तपासलेली कागदपत्रे:*\n${acceptedSummary.map((x) => `• ${x}`).join('\n')}`
+    );
+  }
+  if (rejectedSummary.length > 0) {
+    parts.push(
+      lang === 'en'
+        ? `⚠️ *Could Not Accept:*\n${rejectedSummary.map((x) => `• ${x}`).join('\n')}`
+        : `⚠️ *खालील फाईल्स स्वीकारता आल्या नाहीत:*\n${rejectedSummary.map((x) => `• ${x}`).join('\n')}`
+    );
+  }
+  if (earlyPaymentFlag) {
+    parts.push(
+      lang === 'en'
+        ? 'ℹ️ Please upload the remaining documents first before sending payment.'
+        : 'ℹ️ कृपया पेमेंट करण्यापूर्वी उर्वरित कागदपत्रे पाठवा.'
+    );
+  }
+
+  const remainingLines = finalRemaining
+    .map((d, i) => `${i + 1}. ${lang === 'en' ? d.label : d.label_mr || d.label}`)
+    .join('\n');
+  const feeText = formatFeeSummary(session, lang);
+  const duration = service?.duration || '7-10 working days';
+
+  parts.push(
+    lang === 'en'
+      ? `📄 *Still Needed (${session.service_name} — ${feeText}, ${duration}):*\n${remainingLines}`
+      : `📄 *उर्वरित आवश्यक कागदपत्रे (${session.service_name} — ${feeText}, ${duration}):*\n${remainingLines}`
+  );
+
+  await safeSendText(sock, jid, parts.join('\n\n'), phone);
+}
+
+function bufferIncomingMessage(sock, envelope) {
   const remoteJid = envelope?.key?.remoteJid;
   if (!remoteJid) return;
   if (envelope.key.fromMe) return;
   if (isJidGroup(remoteJid) || isJidBroadcast(remoteJid) || remoteJid === 'status@broadcast') return;
 
-  // Prefer remoteJidAlt when WhatsApp sends an LID JID so phone folder stays human-readable
   const phoneSourceJid =
     remoteJid.endsWith('@lid') && envelope.key.remoteJidAlt
       ? envelope.key.remoteJidAlt
@@ -713,29 +1307,163 @@ async function handleIncomingMessage(sock, envelope) {
   const pushName = envelope.pushName || null;
   const hasMedia = Boolean(unwrapped.imageMessage || unwrapped.documentMessage);
   const text = extractTextFromMessage(unwrapped);
+  const isUnsupportedMedia =
+    !hasMedia &&
+    !text &&
+    Boolean(unwrapped.audioMessage || unwrapped.videoMessage || unwrapped.stickerMessage);
 
-  if (!hasMedia && !text) {
-    // Handle unsupported non-text messages like audio/video/stickers politely
-    if (unwrapped.audioMessage || unwrapped.videoMessage || unwrapped.stickerMessage) {
-      await enqueueForCustomer(phone, async () => {
-        const session = getOrCreateSession(phone, pushName);
-        const msg =
-          session.preferred_lang === 'en'
-            ? '🙏 Please send text messages or clear *Document Photos / PDFs* (voice notes, videos, and stickers cannot be processed).'
-            : '🙏 कृपया फक्त टेक्स्ट मेसेज किंवा स्पष्ट *कागदपत्रांचे फोटो / PDF* पाठवा (ऑडिओ, व्हिडिओ किंवा स्टिकर्स तपासता येत नाहीत).';
-        await safeSendText(sock, remoteJid, msg, phone);
-      });
-    }
-    return;
+  if (!hasMedia && !text && !isUnsupportedMedia) return;
+
+  let batch = pendingBatches.get(phone);
+  if (!batch) {
+    batch = { jid: remoteJid, pushName, items: [], timer: null };
+    pendingBatches.set(phone, batch);
+  } else {
+    clearTimeout(batch.timer);
+    batch.jid = remoteJid;
+    if (pushName) batch.pushName = pushName;
   }
 
-  await enqueueForCustomer(phone, async () => {
-    if (hasMedia) {
-      await handleMediaMessage(sock, remoteJid, phone, envelope, unwrapped, pushName);
-    } else {
-      await handleTextMessage(sock, remoteJid, phone, text, pushName);
+  batch.items.push({ envelope, unwrapped, hasMedia, text, isUnsupportedMedia });
+
+  batch.timer = setTimeout(() => {
+    const flushed = pendingBatches.get(phone);
+    pendingBatches.delete(phone);
+    if (!flushed) return;
+
+    enqueueForCustomer(phone, async () => {
+      await processCustomerBatch(sock, flushed.jid, phone, flushed.items, flushed.pushName);
+    }).catch((err) => {
+      console.error(`[WA] Batch processing error for ${phone}:`, err);
+    });
+  }, DEBOUNCE_MS);
+}
+
+function normalizePairingDigits(rawPhone) {
+  let digits = sanitizePhone(rawPhone);
+  if (digits.length === 10) {
+    digits = `91${digits}`;
+  }
+  return digits;
+}
+
+function formatPairingCode(code) {
+  const clean = String(code || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  return clean.match(/.{1,4}/g)?.join('-') || clean;
+}
+
+/**
+ * Requests an 8-character WhatsApp Pairing Code for the given phone number.
+ * Starts/resets an unregistered socket automatically if logged out or disconnected.
+ */
+export async function requestPairingCode(phoneNumber) {
+  const cleanDigits = normalizePairingDigits(phoneNumber);
+  if (cleanDigits.length < 11 || cleanDigits.length > 15) {
+    throw new Error('Please enter a valid 10-digit Indian mobile number or international digits (e.g. 918605192561).');
+  }
+
+  if (botState.status === 'connected') {
+    throw new Error('WhatsApp is already connected. Logout first before pairing a new device.');
+  }
+
+  pendingPairingPhone = cleanDigits;
+
+  if (!activeSock || botState.status === 'logged_out' || botState.status === 'disconnected') {
+    await logoutAndResetWhatsApp({ skipLogoutCall: true });
+  }
+
+  // Wait up to 10s for socket to initialize & reach unregistered QR-ready state
+  for (let i = 0; i < 40; i++) {
+    if (botState.status === 'connected') {
+      throw new Error('WhatsApp connected while waiting for pairing code.');
     }
+    if (botState.pairingCode && pendingPairingPhone === cleanDigits) {
+      return { pairingCode: botState.pairingCode, phone: cleanDigits };
+    }
+    if (activeSock && !activeSock.authState?.creds?.registered && (botState.qrDataUrl || botState.status === 'qr_ready')) {
+      try {
+        const code = await activeSock.requestPairingCode(cleanDigits);
+        const formatted = formatPairingCode(code);
+        setBotState({
+          status: 'pairing_ready',
+          pairingCode: formatted,
+          lastError: null
+        });
+        console.log(`\n[WA] Pairing Code for +${cleanDigits}: ${formatted}\n`);
+        return { pairingCode: formatted, phone: cleanDigits };
+      } catch (err) {
+        console.error('[WA] requestPairingCode error:', err.message);
+        throw new Error(`Failed to generate pairing code: ${err.message}`);
+      }
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  throw new Error('WhatsApp socket is not ready yet for pairing. Try resetting session and retrying.');
+}
+
+/**
+ * Properly logs out the Baileys socket, clears auth_info safely, and starts a fresh QR/pairing session.
+ */
+export async function logoutAndResetWhatsApp({ skipLogoutCall = false } = {}) {
+  currentSocketGen += 1;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnectAttempts = 0;
+  pairingRequested = false;
+
+  const sockToClose = activeSock;
+  activeSock = null;
+
+  if (sockToClose) {
+    if (!skipLogoutCall && botState.status === 'connected') {
+      try {
+        await Promise.race([
+          sockToClose.logout(),
+          new Promise((resolve) => setTimeout(resolve, 3000))
+        ]);
+      } catch (err) {
+        console.warn('[WA] Logout warning (continuing reset):', err.message);
+      }
+    }
+    try {
+      sockToClose.end?.(undefined);
+    } catch {
+      // ignore close errors
+    }
+    try {
+      sockToClose.ws?.close?.();
+    } catch {
+      // ignore ws close errors
+    }
+  }
+
+  try {
+    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+  } catch (err) {
+    console.warn('[WA] Auth dir cleanup warning:', err.message);
+  }
+  fs.mkdirSync(AUTH_DIR, { recursive: true });
+
+  setBotState({
+    status: process.env.SKIP_WA_BOT === 'true' ? 'disconnected' : 'connecting',
+    connectedPhone: null,
+    connectedName: null,
+    qrDataUrl: null,
+    pairingCode: null,
+    lastError: null
   });
+
+  if (process.env.SKIP_WA_BOT !== 'true') {
+    startWhatsAppBot().catch((err) => {
+      console.error('[WA] Restart after reset failed:', err.message);
+      setBotState({ status: 'disconnected', lastError: err.message });
+    });
+  }
+
+  return getWhatsAppStatus();
 }
 
 /**
@@ -748,6 +1476,8 @@ export async function startWhatsAppBot() {
     reconnectTimer = null;
   }
 
+  const gen = ++currentSocketGen;
+
   fs.mkdirSync(AUTH_DIR, { recursive: true });
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
   await ensurePaymentQr();
@@ -756,6 +1486,8 @@ export async function startWhatsAppBot() {
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
+
+  if (gen !== currentSocketGen) return null;
 
   const sock = makeWASocket({
     version,
@@ -775,48 +1507,63 @@ export async function startWhatsAppBot() {
   sock.ev.on('creds.update', saveCreds);
 
   sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
+    if (gen !== currentSocketGen) return;
 
-    const pairingPhone = sanitizePhone(process.env.PAIRING_PHONE || '');
+    const { connection, lastDisconnect, qr } = update;
+    const pairingPhone = pendingPairingPhone || normalizePairingDigits(process.env.PAIRING_PHONE || '');
 
     if (qr) {
+      let dataUrl = null;
+      try {
+        dataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
+      } catch {
+        dataUrl = null;
+      }
+
       if (pairingPhone && !state.creds.registered && !pairingRequested) {
         pairingRequested = true;
         try {
           const code = await sock.requestPairingCode(pairingPhone);
-          const formatted = code?.match(/.{1,4}/g)?.join('-') || code;
-          setBotState({ status: 'qr_ready', pairingCode: formatted, qrDataUrl: null });
+          const formatted = formatPairingCode(code);
+          setBotState({
+            status: 'pairing_ready',
+            pairingCode: formatted,
+            qrDataUrl: dataUrl,
+            lastError: null
+          });
           console.log(`\n[WA] Pairing Code for +${pairingPhone}: ${formatted}`);
           console.log('[WA] Enter this code on your phone: WhatsApp -> Linked Devices -> Link with phone number.\n');
         } catch (err) {
           console.error('[WA] Pairing code request failed, falling back to QR:', err.message);
+          setBotState({ status: 'qr_ready', qrDataUrl: dataUrl });
         }
-      }
-
-      if (!pairingPhone) {
-        console.log('\n[WA] Scan this QR code with WhatsApp (Linked Devices):');
-        qrcodeTerminal.generate(qr, { small: true });
-      }
-
-      try {
-        const dataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
-        setBotState({ status: 'qr_ready', qrDataUrl: dataUrl });
-      } catch {
-        setBotState({ status: 'qr_ready', qrDataUrl: null });
+      } else {
+        if (!pairingPhone) {
+          console.log('\n[WA] Scan this QR code with WhatsApp (Linked Devices):');
+          qrcodeTerminal.generate(qr, { small: true });
+        }
+        setBotState({
+          status: botState.pairingCode ? 'pairing_ready' : 'qr_ready',
+          qrDataUrl: dataUrl,
+          lastError: null
+        });
       }
     }
 
     if (connection === 'open') {
       reconnectAttempts = 0;
+      pendingPairingPhone = '';
       const myPhone = sanitizePhone(sock.user?.id || '');
+      const myName = sock.user?.name || state.creds?.me?.name || null;
       setBotState({
         status: 'connected',
         connectedPhone: myPhone || null,
+        connectedName: myName,
         qrDataUrl: null,
         pairingCode: null,
         lastError: null
       });
-      console.log(`[WA] Connected as +${myPhone || 'unknown'}`);
+      console.log(`[WA] Connected as +${myPhone || 'unknown'}${myName ? ` (${myName})` : ''}`);
     }
 
     if (connection === 'close') {
@@ -828,18 +1575,26 @@ export async function startWhatsAppBot() {
         setBotState({
           status: 'logged_out',
           connectedPhone: null,
+          connectedName: null,
           qrDataUrl: null,
-          lastError: 'Session logged out. Delete auth_info folder and restart to re-link.'
+          pairingCode: null,
+          lastError: 'Session logged out. Click "Generate New QR / Reset Session" to re-link.'
         });
-        console.error('[WA] Logged out from WhatsApp. Delete ./auth_info and restart to scan QR again.');
+        console.error('[WA] Logged out from WhatsApp. Reset session from dashboard or delete ./auth_info.');
         return;
       }
 
       reconnectAttempts += 1;
       const delayMs = Math.min(2000 * Math.pow(1.5, reconnectAttempts - 1), 15000);
-      setBotState({ status: 'disconnected', connectedPhone: null, lastError: errMsg });
+      setBotState({
+        status: 'disconnected',
+        connectedPhone: null,
+        connectedName: null,
+        lastError: errMsg
+      });
       console.log(`[WA] Reconnecting in ${Math.round(delayMs / 1000)}s (attempt ${reconnectAttempts})...`);
       reconnectTimer = setTimeout(() => {
+        if (gen !== currentSocketGen) return;
         startWhatsAppBot().catch((err) => {
           console.error('[WA] Reconnect error:', err.message);
         });
@@ -847,13 +1602,13 @@ export async function startWhatsAppBot() {
     }
   });
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
+  sock.ev.on('messages.upsert', ({ messages, type }) => {
+    if (gen !== currentSocketGen || type !== 'notify') return;
     for (const msg of messages) {
       try {
-        await handleIncomingMessage(sock, msg);
+        bufferIncomingMessage(sock, msg);
       } catch (err) {
-        console.error('[WA] Unhandled message error:', err);
+        console.error('[WA] Buffering message error:', err);
       }
     }
   });
