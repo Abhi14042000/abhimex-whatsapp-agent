@@ -15,6 +15,7 @@ import {
   initDb,
   resetSession,
   toggleServiceActive,
+  toggleServiceMenu,
   updateOrderStatus,
   updateService
 } from './db.js';
@@ -256,6 +257,19 @@ app.post('/api/services/:id/toggle', requireAuth, (req, res) => {
   }
 });
 
+app.post('/api/services/:id/menu-toggle', requireAuth, (req, res) => {
+  try {
+    const toggled = toggleServiceMenu(req.params.id);
+    if (!toggled) {
+      return res.status(404).json({ error: 'Service not found' });
+    }
+    res.json({ ok: true, service: toggled });
+  } catch (err) {
+    console.error('[API] Menu toggle error:', err);
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.post('/api/sessions/:phone/reset', requireAuth, (req, res) => {
   try {
     const phone = String(req.params.phone || '').replace(/\D/g, '');
@@ -478,12 +492,20 @@ app.get('/', requireAuth, (_req, res) => {
       </div>
     </section>
 
+    <!-- Toast Notification Banner -->
+    <div id="dashboard-toast" class="hidden fixed top-5 right-5 z-50 max-w-sm px-4 py-3 rounded-xl shadow-lg text-xs font-semibold text-white transition-all"></div>
+
     <!-- Manage Services (Fee, Duration & Docs) -->
     <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
       <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 class="text-base font-bold text-slate-900">Manage Services (Fee, Duration & Docs)</h2>
-          <p class="text-xs text-slate-500">Live catalog stored in SQLite — changes update WhatsApp bot replies & pricing immediately.</p>
+          <div class="flex flex-wrap items-center gap-2.5">
+            <h2 class="text-base font-bold text-slate-900">Manage Services (Fee, Duration & Docs)</h2>
+            <span id="menu-counter-badge" class="px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-xs font-semibold border border-indigo-200">
+              WhatsApp Menu Selected: 0 / 9
+            </span>
+          </div>
+          <p class="text-xs text-slate-500 mt-0.5">Live catalog stored in SQLite — pick up to 9 active services for Option 1 in WhatsApp (Option 10 is always Other Service).</p>
         </div>
         <button onclick="openServiceModal()" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition">
           + Add New Service
@@ -497,6 +519,7 @@ app.get('/', requireAuth, (_req, res) => {
               <th class="px-4 py-3">Fee</th>
               <th class="px-4 py-3">Duration</th>
               <th class="px-4 py-3">Required Documents</th>
+              <th class="px-4 py-3 text-center">WhatsApp Menu (Max 9)</th>
               <th class="px-4 py-3">Status</th>
               <th class="px-4 py-3 text-right">Actions</th>
             </tr>
@@ -910,10 +933,41 @@ app.get('/', requireAuth, (_req, res) => {
       await refreshDashboard();
     }
 
+    let toastTimer = null;
+    function showToast(msg, isError = false) {
+      const el = document.getElementById('dashboard-toast');
+      if (!el) return;
+      el.textContent = msg;
+      el.className = 'fixed top-5 right-5 z-50 max-w-sm px-4 py-3 rounded-xl shadow-lg text-xs font-semibold text-white ' +
+        (isError ? 'bg-rose-600' : 'bg-emerald-600');
+      el.classList.remove('hidden');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.add('hidden'), 3500);
+    }
+
     async function toggleService(id) {
       const res = await fetch('/api/services/' + encodeURIComponent(id) + '/toggle', { method: 'POST' });
       if (res.status === 401) { window.location.href = '/login'; return; }
       await refreshDashboard();
+    }
+
+    async function toggleServiceMenu(id, checkboxEl) {
+      try {
+        const res = await fetch('/api/services/' + encodeURIComponent(id) + '/menu-toggle', { method: 'POST' });
+        if (res.status === 401) { window.location.href = '/login'; return; }
+        const data = await res.json();
+        if (!res.ok) {
+          if (checkboxEl) checkboxEl.checked = !checkboxEl.checked;
+          showToast(data.error || 'Could not update WhatsApp menu slot', true);
+          await refreshDashboard();
+          return;
+        }
+        showToast(data.service.show_in_menu ? 'Added to WhatsApp Option 1 menu!' : 'Removed from WhatsApp Option 1 menu.');
+        await refreshDashboard();
+      } catch (err) {
+        if (checkboxEl) checkboxEl.checked = !checkboxEl.checked;
+        showToast('Network error updating WhatsApp menu', true);
+      }
     }
 
     async function resetCustomerSession(phone) {
@@ -986,15 +1040,48 @@ app.get('/', requireAuth, (_req, res) => {
         document.getElementById('stat-sessions').textContent = data.stats.activeSessions;
         document.getElementById('stat-docs').textContent = data.stats.totalDocs;
 
-        // Services Table
+        // Services Table & WhatsApp Menu Counter Badge
         const svcBody = document.getElementById('services-body');
+        const menuBadge = document.getElementById('menu-counter-badge');
+        const activeMenuServices = latestServices.filter((s) => s.is_active && s.show_in_menu);
+        const menuCount = activeMenuServices.length;
+        if (menuBadge) {
+          menuBadge.textContent = 'WhatsApp Menu Selected: ' + menuCount + ' / 9';
+          menuBadge.className = menuCount >= 9
+            ? 'px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 text-xs font-semibold border border-amber-300'
+            : 'px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-xs font-semibold border border-indigo-200';
+        }
+
         if (!latestServices.length) {
-          svcBody.innerHTML = '<tr><td colspan="6" class="px-4 py-6 text-center text-slate-400">No services configured.</td></tr>';
+          svcBody.innerHTML = '<tr><td colspan="7" class="px-4 py-6 text-center text-slate-400">No services configured.</td></tr>';
         } else {
+          let menuPos = 0;
           svcBody.innerHTML = latestServices.map((svc) => {
             const docsHtml = (svc.required_docs || [])
               .map((d) => '<span class="inline-block bg-slate-100 text-slate-700 px-2 py-0.5 rounded mr-1 mb-1">' + esc(d.label) + '</span>')
               .join('');
+            const isChecked = Boolean(svc.is_active && svc.show_in_menu);
+            if (isChecked) menuPos += 1;
+            const limitBlocked = !isChecked && menuCount >= 9;
+            const isDisabled = !svc.is_active || limitBlocked;
+            const disableReason = !svc.is_active
+              ? 'Enable service first'
+              : (limitBlocked ? 'Max 9 services reached' : 'Toggle WhatsApp Menu visibility');
+            const menuToggleHtml =
+              '<div class="inline-flex flex-col items-center gap-1" title="' + esc(disableReason) + '">' +
+                '<label class="relative inline-flex items-center ' + (isDisabled ? 'cursor-not-allowed opacity-45' : 'cursor-pointer') + '">' +
+                  '<input type="checkbox" class="sr-only peer" ' +
+                    (isChecked ? 'checked ' : '') +
+                    (isDisabled ? 'disabled ' : '') +
+                    'onchange="toggleServiceMenu(' + svc.id + ', this)" />' +
+                  '<div class="w-9 h-5 bg-slate-200 rounded-full peer peer-checked:bg-indigo-600 after:content-[&quot;&quot;] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border after:border-slate-300 after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-4"></div>' +
+                '</label>' +
+                (isChecked
+                  ? '<span class="text-[10px] font-bold text-indigo-700">Slot #' + menuPos + '</span>'
+                  : (limitBlocked
+                      ? '<span class="text-[10px] text-amber-700">Max 9</span>'
+                      : (!svc.is_active ? '<span class="text-[10px] text-slate-400">Inactive</span>' : ''))) +
+              '</div>';
             const statusBadge = svc.is_active
               ? '<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold">Active</span>'
               : '<span class="px-2 py-0.5 rounded-full bg-slate-200 text-slate-600 font-semibold">Inactive</span>';
@@ -1003,6 +1090,7 @@ app.get('/', requireAuth, (_req, res) => {
               '<td class="px-4 py-3 font-bold text-emerald-700">₹' + esc(svc.fee) + '</td>' +
               '<td class="px-4 py-3 text-slate-700">' + esc(svc.duration) + '</td>' +
               '<td class="px-4 py-3 max-w-xs">' + (docsHtml || '<span class="text-slate-400">None</span>') + '</td>' +
+              '<td class="px-4 py-3 text-center">' + menuToggleHtml + '</td>' +
               '<td class="px-4 py-3">' + statusBadge + '</td>' +
               '<td class="px-4 py-3 text-right space-x-1 whitespace-nowrap">' +
                 '<button onclick="openServiceModal(' + svc.id + ')" class="px-2.5 py-1 rounded bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold border border-indigo-200">Edit</button>' +

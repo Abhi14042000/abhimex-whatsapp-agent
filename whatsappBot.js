@@ -19,6 +19,7 @@ import {
   createCrmOrder,
   generateDailyOrdersExcel,
   getBotMeta,
+  getMenuServices,
   getOrCreateSession,
   getOrdersByPhoneOrQuery,
   isUtrUsed,
@@ -342,27 +343,34 @@ export function formatUnlistedServiceMessage(lang = 'mr') {
   );
 }
 
-export function formatServiceMenuMessage(services = [], lang = 'mr', customIntro = '') {
+export function formatServiceMenuMessage(menuServices = [], lang = 'mr', customIntro = '') {
   const isEn = lang === 'en';
+  const list = (Array.isArray(menuServices) ? menuServices : []).slice(0, 9);
   const header =
     customIntro ||
     (isEn
       ? `Please reply with the number or name of the service you need:`
       : `कृपया खालीलपैकी कोणती सेवा हवी आहे ते नंबर किंवा नाव पाठवा:`);
 
-  return (
-    `${header}\n\n` +
-    `1. Income Certificate (उत्पन्नाचा दाखला)\n` +
-    `2. Domicile / Nationality Certificate (रहिवासी दाखला)\n` +
-    `3. Caste Certificate (जातीचा दाखला)\n` +
-    `4. Non-Creamy Layer Certificate (नॉन-क्रिमी लेयर)\n` +
-    `5. Gazette / Name Change (राजपत्र / नाव बदल)\n` +
-    `6. New PAN Card / PAN Correction (पॅन कार्ड)\n` +
-    `7. Driving Licence / Learning Licence (ड्रायव्हिंग लायसन्स)\n` +
-    `8. Registered Rent Agreement (रेंट अग्रीमेंट)\n` +
-    `9. Birth / Death Certificate (जन्म / मृत्यू दाखला)\n` +
-    `10. इतर सेवा (Other Service — कृपया सेवेचे नाव टाईप करा)`
+  const lines = list.map((svc, idx) => {
+    const name = String(svc.name || '').trim();
+    let mr = String(svc.name_mr || '').trim();
+    const parenSuffix = `(${name})`;
+    if (mr.endsWith(parenSuffix)) {
+      mr = mr.slice(0, -parenSuffix.length).trim();
+    }
+    const mrPart = mr && mr.toLowerCase() !== name.toLowerCase() ? ` (${mr})` : '';
+    return `${idx + 1}. ${name}${mrPart}`;
+  });
+
+  const otherNum = list.length + 1;
+  lines.push(
+    isEn
+      ? `${otherNum}. Other Service (Please type the service name)`
+      : `${otherNum}. इतर सेवा (Other Service — कृपया सेवेचे नाव टाईप करा)`
   );
+
+  return `${header}\n\n${lines.join('\n')}`;
 }
 
 function formatRequirementLines(reqState, lang = 'mr', includeOptional = false) {
@@ -1118,8 +1126,12 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
       // Main Menu (1, 2, 3)
       if (session.menu_step === 'MAIN_MENU' && /^[123]$/.test(combinedText)) {
         if (combinedText === '1') {
-          session = updateSession(phone, { menu_step: 'SERVICE_MENU' });
-          await safeSendText(sock, jid, formatServiceMenuMessage([], langNow), phone);
+          const menuServices = getMenuServices();
+          session = updateSession(phone, {
+            menu_step: 'SERVICE_MENU',
+            menu_service_keys: menuServices.map((s) => s.service_key)
+          });
+          await safeSendText(sock, jid, formatServiceMenuMessage(menuServices, langNow), phone);
           return;
         }
         if (combinedText === '2') {
@@ -1140,16 +1152,24 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         }
       }
 
-      // Service Menu (1..9 or 10)
+      // Dynamic Service Menu (1..N selected services, N+1 Other Service)
       if (session.menu_step === 'SERVICE_MENU' && /^\d{1,2}$/.test(combinedText)) {
         const choice = Number(combinedText);
-        if (choice >= 1 && choice <= 9) {
-          const pickedKey = TOP_9_SERVICE_KEYS[choice - 1];
+        const liveMenu = getMenuServices();
+        const shownKeys =
+          Array.isArray(session.menu_service_keys) && session.menu_service_keys.length > 0
+            ? session.menu_service_keys
+            : liveMenu.map((s) => s.service_key);
+        const otherNum = shownKeys.length + 1;
+
+        if (choice >= 1 && choice <= shownKeys.length) {
+          const pickedKey = shownKeys[choice - 1];
           const picked = getServiceById(pickedKey);
           if (picked) {
             session = updateSession(phone, {
               state: 'SERVICE_SELECTED',
               menu_step: 'NONE',
+              menu_service_keys: [],
               service_id: picked.service_key,
               service_name: picked.name,
               base_fee: picked.fee,
@@ -1168,13 +1188,23 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
             );
             return;
           }
+          // If the chosen service was recently deactivated, show refreshed menu
+          session = updateSession(phone, {
+            menu_step: 'SERVICE_MENU',
+            menu_service_keys: liveMenu.map((s) => s.service_key)
+          });
+          await safeSendText(sock, jid, formatServiceMenuMessage(liveMenu, langNow), phone);
+          return;
         }
-        if (choice === 10) {
-          session = updateSession(phone, { menu_step: 'OTHER_SERVICE_PROMPT' });
+        if (choice === otherNum) {
+          session = updateSession(phone, {
+            menu_step: 'OTHER_SERVICE_PROMPT',
+            menu_service_keys: []
+          });
           const askOther =
             langNow === 'en'
-              ? '✍️ Please type the name of the service you need (e.g., Aadhaar Update, Passport, Marriage Certificate):'
-              : '✍️ कृपया तुम्हाला हव्या असलेल्या सेवेचे नाव टाईप करा (उदा. आधार अपडेट, पासपोर्ट, मॅरेज सर्टिफिकेट):';
+              ? '✍️ Please type the name of the service you need (e.g., Aadhaar Address Change, Food Licence, Passport):'
+              : '✍️ कृपया तुम्हाला हव्या असलेल्या सेवेचे नाव टाईप करा (उदा. आधार पत्ता बदल, फूड लायसन्स, पासपोर्ट):';
           await safeSendText(sock, jid, askOther, phone);
           return;
         }
@@ -1448,14 +1478,18 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
 
   const lang = session.preferred_lang || 'mr';
 
-  // Step 2: If still IDLE (no service selected yet), send ONE structured service menu reply
+  // Step 2: If still IDLE (no service selected yet), send ONE structured dynamic menu reply
   if (session.state === 'IDLE' || !session.service_id) {
-    const services = getServicesList({ includeInactive: false });
+    const menuServices = getMenuServices();
+    session = updateSession(phone, {
+      menu_step: 'SERVICE_MENU',
+      menu_service_keys: menuServices.map((s) => s.service_key)
+    });
     const intro =
       lang === 'en'
         ? 'Before sending documents, please reply with the number or name of the service you need:'
         : 'कागदपत्रे पाठवण्यापूर्वी कृपया तुम्हाला कोणती सेवा हवी आहे त्याचा क्रमांक किंवा नाव पाठवा:';
-    await safeSendText(sock, jid, formatServiceMenuMessage(services, lang, intro), phone);
+    await safeSendText(sock, jid, formatServiceMenuMessage(menuServices, lang, intro), phone);
     return;
   }
 

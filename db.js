@@ -203,7 +203,27 @@ function seedServicesIfEmpty(db) {
   const hasNewAadhaar = selectExistingStmt.get('aadhaar_address_change');
   const legacyAadhaar = selectExistingStmt.get('aadhaar_update');
   if (hasNewAadhaar && legacyAadhaar && String(legacyAadhaar.required_docs_json || '').trim().startsWith('[')) {
-    db.prepare('UPDATE services SET is_active = 0, updated_at = ? WHERE id = ?').run(ts, legacyAadhaar.id);
+    db.prepare('UPDATE services SET is_active = 0, show_in_menu = 0, updated_at = ? WHERE id = ?').run(
+      ts,
+      legacyAadhaar.id
+    );
+  }
+
+  // On initial setup (only if zero services have show_in_menu = 1), default-enable the first 9 active services
+  const menuCount = Number(
+    db.prepare('SELECT COUNT(*) AS cnt FROM services WHERE is_active = 1 AND show_in_menu = 1').get().cnt
+  );
+  if (menuCount === 0) {
+    db.prepare(`
+      UPDATE services
+      SET show_in_menu = 1
+      WHERE id IN (
+        SELECT id FROM services
+        WHERE is_active = 1
+        ORDER BY sort_order ASC, id ASC
+        LIMIT 9
+      )
+    `).run();
   }
 }
 
@@ -229,6 +249,8 @@ export function initDb() {
       required_docs_json TEXT NOT NULL DEFAULT '[]',
       notes TEXT DEFAULT '',
       is_active INTEGER NOT NULL DEFAULT 1,
+      show_in_menu INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -251,6 +273,7 @@ export function initDb() {
       extracted_data_json TEXT NOT NULL DEFAULT '{}',
       awaiting_staff_lookup INTEGER NOT NULL DEFAULT 0,
       menu_step TEXT NOT NULL DEFAULT 'NONE',
+      menu_service_keys_json TEXT NOT NULL DEFAULT '[]',
       last_message TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -315,6 +338,15 @@ export function initDb() {
     );
   `);
 
+  // Safe schema migration for services (show_in_menu & sort_order)
+  const serviceCols = db.prepare('PRAGMA table_info(services)').all().map((c) => c.name);
+  if (!serviceCols.includes('show_in_menu')) {
+    db.exec('ALTER TABLE services ADD COLUMN show_in_menu INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!serviceCols.includes('sort_order')) {
+    db.exec('ALTER TABLE services ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0');
+  }
+
   // Safe schema migration for existing DBs created before base_fee/extra_fee
   const sessionCols = db.prepare('PRAGMA table_info(customer_sessions)').all().map((c) => c.name);
   if (!sessionCols.includes('base_fee')) {
@@ -332,6 +364,9 @@ export function initDb() {
   }
   if (!sessionCols.includes('menu_step')) {
     db.exec("ALTER TABLE customer_sessions ADD COLUMN menu_step TEXT NOT NULL DEFAULT 'NONE'");
+  }
+  if (!sessionCols.includes('menu_service_keys_json')) {
+    db.exec("ALTER TABLE customer_sessions ADD COLUMN menu_service_keys_json TEXT NOT NULL DEFAULT '[]'");
   }
 
   // Safe schema migration for crm_orders (remarks & updated_at)
@@ -367,6 +402,8 @@ function hydrateService(row) {
     required_docs: flattenDocRulesForDisplay(docRules),
     notes: row.notes || '',
     is_active: Boolean(row.is_active),
+    show_in_menu: Boolean(row.show_in_menu),
+    sort_order: Number(row.sort_order || 0),
     created_at: row.created_at,
     updated_at: row.updated_at
   };
@@ -378,9 +415,29 @@ function hydrateService(row) {
 export function getServices({ includeInactive = false } = {}) {
   const db = getDb();
   const sql = includeInactive
-    ? 'SELECT * FROM services ORDER BY id ASC'
-    : 'SELECT * FROM services WHERE is_active = 1 ORDER BY id ASC';
+    ? 'SELECT * FROM services ORDER BY sort_order ASC, id ASC'
+    : 'SELECT * FROM services WHERE is_active = 1 ORDER BY sort_order ASC, id ASC';
   return db.prepare(sql).all().map(hydrateService);
+}
+
+/**
+ * Returns ALL active services (for matching custom/typed queries under Other Service).
+ */
+export function getAllActiveServices() {
+  return getServices({ includeInactive: false });
+}
+
+/**
+ * Returns up to 9 active services selected to appear in the WhatsApp Option 1 menu.
+ */
+export function getMenuServices() {
+  const db = getDb();
+  return db
+    .prepare(
+      'SELECT * FROM services WHERE is_active = 1 AND show_in_menu = 1 ORDER BY sort_order ASC, id ASC LIMIT 9'
+    )
+    .all()
+    .map(hydrateService);
 }
 
 /**
@@ -400,7 +457,18 @@ export function getServiceByKey(idOrKey, { includeInactive = false } = {}) {
 /**
  * Creates a new service in SQLite.
  */
-export function createService({ service_key, name, name_mr, fee, duration, required_docs, notes = '', is_active = true }) {
+export function createService({
+  service_key,
+  name,
+  name_mr,
+  fee,
+  duration,
+  required_docs,
+  notes = '',
+  is_active = true,
+  show_in_menu = false,
+  sort_order = 0
+}) {
   const db = getDb();
   const cleanName = String(name || '').trim();
   if (!cleanName) throw new Error('Service name is required');
@@ -411,12 +479,23 @@ export function createService({ service_key, name, name_mr, fee, duration, requi
     throw new Error(`Service key "${key}" already exists`);
   }
 
+  const activeFlag = is_active ? 1 : 0;
+  let menuFlag = activeFlag && show_in_menu ? 1 : 0;
+  if (menuFlag) {
+    const currentMenuCount = Number(
+      db.prepare('SELECT COUNT(*) AS cnt FROM services WHERE is_active = 1 AND show_in_menu = 1').get().cnt
+    );
+    if (currentMenuCount >= 9) {
+      throw new Error('Maximum 9 services can be shown in the WhatsApp menu. Uncheck one first.');
+    }
+  }
+
   const docs = normalizeRequiredDocs(required_docs);
   const ts = nowIso();
   const info = db.prepare(`
     INSERT INTO services (
-      service_key, name, name_mr, fee, duration, required_docs_json, notes, is_active, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      service_key, name, name_mr, fee, duration, required_docs_json, notes, is_active, show_in_menu, sort_order, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     key,
     cleanName,
@@ -425,7 +504,9 @@ export function createService({ service_key, name, name_mr, fee, duration, requi
     String(duration || '7-10 working days').trim(),
     JSON.stringify(docs),
     String(notes || '').trim(),
-    is_active ? 1 : 0,
+    activeFlag,
+    menuFlag,
+    Number(sort_order || 0),
     ts,
     ts
   );
@@ -435,6 +516,7 @@ export function createService({ service_key, name, name_mr, fee, duration, requi
 
 /**
  * Updates an existing service by numeric ID or `service_key`.
+ * Setting `is_active = false` automatically clears `show_in_menu = 0`.
  */
 export function updateService(idOrKey, patch = {}) {
   const db = getDb();
@@ -447,6 +529,19 @@ export function updateService(idOrKey, patch = {}) {
   const duration = patch.duration !== undefined ? String(patch.duration).trim() : current.duration;
   const notes = patch.notes !== undefined ? String(patch.notes).trim() : current.notes;
   const is_active = patch.is_active !== undefined ? (patch.is_active ? 1 : 0) : (current.is_active ? 1 : 0);
+  const sort_order = patch.sort_order !== undefined ? Number(patch.sort_order || 0) : Number(current.sort_order || 0);
+
+  let show_in_menu = patch.show_in_menu !== undefined ? (patch.show_in_menu ? 1 : 0) : (current.show_in_menu ? 1 : 0);
+  if (!is_active) {
+    show_in_menu = 0;
+  } else if (show_in_menu === 1 && !current.show_in_menu) {
+    const otherMenuCount = Number(
+      db.prepare('SELECT COUNT(*) AS cnt FROM services WHERE is_active = 1 AND show_in_menu = 1 AND id != ?').get(current.id).cnt
+    );
+    if (otherMenuCount >= 9) {
+      throw new Error('Maximum 9 services can be shown in the WhatsApp menu. Uncheck one first.');
+    }
+  }
   let nextDocRules = current.doc_rules;
   if (patch.doc_rules !== undefined) {
     nextDocRules = normalizeDocRules(patch.doc_rules);
@@ -480,6 +575,8 @@ export function updateService(idOrKey, patch = {}) {
         required_docs_json = ?,
         notes = ?,
         is_active = ?,
+        show_in_menu = ?,
+        sort_order = ?,
         updated_at = ?
     WHERE id = ?
   `).run(
@@ -490,6 +587,8 @@ export function updateService(idOrKey, patch = {}) {
     JSON.stringify(nextDocRules),
     notes,
     is_active,
+    show_in_menu,
+    sort_order,
     nowIso(),
     current.id
   );
@@ -498,12 +597,32 @@ export function updateService(idOrKey, patch = {}) {
 }
 
 /**
- * Toggles active/inactive status of a service.
+ * Toggles active/inactive status of a service (automatically clears show_in_menu when disabled).
  */
 export function toggleServiceActive(idOrKey) {
   const current = getServiceByKey(idOrKey, { includeInactive: true });
   if (!current) return null;
-  return updateService(current.id, { is_active: !current.is_active });
+  const nextActive = !current.is_active;
+  return updateService(current.id, {
+    is_active: nextActive,
+    ...(nextActive ? {} : { show_in_menu: false })
+  });
+}
+
+/**
+ * Toggles whether an active service appears in the WhatsApp Top-9 menu (enforces max 9 active services).
+ */
+export function toggleServiceMenu(idOrKey) {
+  const current = getServiceByKey(idOrKey, { includeInactive: true });
+  if (!current) return null;
+
+  if (!current.show_in_menu) {
+    if (!current.is_active) {
+      throw new Error('Cannot add an inactive service to the WhatsApp menu. Enable the service first.');
+    }
+    return updateService(current.id, { show_in_menu: true });
+  }
+  return updateService(current.id, { show_in_menu: false });
 }
 
 function hydrateSession(row) {
@@ -530,6 +649,7 @@ function hydrateSession(row) {
     extracted_data: safeJsonParse(row.extracted_data_json, {}),
     awaiting_staff_lookup: Boolean(row.awaiting_staff_lookup),
     menu_step: row.menu_step || 'NONE',
+    menu_service_keys: safeJsonParse(row.menu_service_keys_json, []),
     last_message: row.last_message || null,
     created_at: row.created_at,
     updated_at: row.updated_at
@@ -631,6 +751,10 @@ export function updateSession(phone, patch = {}) {
     fields.push('extracted_data_json = ?');
     values.push(JSON.stringify(normalizedPatch.extracted_data || {}));
   }
+  if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'menu_service_keys')) {
+    fields.push('menu_service_keys_json = ?');
+    values.push(JSON.stringify(normalizedPatch.menu_service_keys || []));
+  }
   if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'awaiting_staff_lookup')) {
     fields.push('awaiting_staff_lookup = ?');
     values.push(normalizedPatch.awaiting_staff_lookup ? 1 : 0);
@@ -665,6 +789,7 @@ export function resetSession(phone) {
         extracted_data_json = '{}',
         awaiting_staff_lookup = 0,
         menu_step = 'NONE',
+        menu_service_keys_json = '[]',
         updated_at = ?
     WHERE phone = ?
   `).run(ts, phone);

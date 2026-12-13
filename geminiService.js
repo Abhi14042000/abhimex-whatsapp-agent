@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import { GoogleGenAI, Type } from '@google/genai';
-import { getServiceByKey, getServices } from './db.js';
+import { getAllActiveServices, getServiceByKey, getServices } from './db.js';
 
 export function getServicesList(options = {}) {
-  return getServices(options);
+  return options.includeInactive ? getServices(options) : getAllActiveServices();
 }
 
 export function getServiceById(serviceKey, options = {}) {
@@ -250,7 +250,7 @@ export function verifyMerchantReceiver(receiverName, receiverUpi) {
  * Passes exact MERCHANT_NAME, MERCHANT_UPI_ID, and BANK_DETAILS so Gemini never hallucinates fake UPI IDs.
  */
 export async function processTextEnquiry({ message, session, isStaff = false }) {
-  const activeServices = getServices({ includeInactive: false });
+  const activeServices = getAllActiveServices();
   const isNewSession = session.state === 'IDLE' && !session.service_id;
   const { merchantName, merchantUpi, bankDetails } = getConfiguredMerchantInfo();
 
