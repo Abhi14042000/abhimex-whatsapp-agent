@@ -173,10 +173,76 @@ function extractTextFromMessage(msg) {
   ).trim();
 }
 
+export function computeRemainingRequirements(session) {
+  const rules = session?.doc_rules || {
+    mandatory: session?.required_docs || [],
+    any_of: [],
+    optional: [],
+    required_text_fields: []
+  };
+  const collected = session?.collected_docs || [];
+  const collectedKeys = new Set(collected.map((c) => c.doc_key).filter(Boolean));
+  const textFields = session?.extracted_data?.text_fields || {};
+
+  const missingMandatory = (rules.mandatory || []).filter((d) => !collectedKeys.has(d.key));
+
+  const missingAnyOfGroups = [];
+  const satisfiedAnyOfDocs = [];
+  for (const group of rules.any_of || []) {
+    const matched = (group || []).find((d) => collectedKeys.has(d.key));
+    if (matched) {
+      satisfiedAnyOfDocs.push(matched);
+    } else if (group && group.length > 0) {
+      missingAnyOfGroups.push(group);
+    }
+  }
+
+  const optionalDocs = (rules.optional || []).filter((d) => !collectedKeys.has(d.key));
+
+  const missingTextFields = (rules.required_text_fields || []).filter((tf) => {
+    const val = textFields[tf.key];
+    return !val || !String(val).trim();
+  });
+
+  const matchableDocs = [
+    ...missingMandatory.map((d) => ({ ...d, isOptional: false })),
+    ...missingAnyOfGroups.flat().map((d) => ({ ...d, isOptional: false })),
+    ...optionalDocs.map((d) => ({ ...d, isOptional: true }))
+  ];
+
+  const isComplete =
+    missingMandatory.length === 0 &&
+    missingAnyOfGroups.length === 0 &&
+    missingTextFields.length === 0;
+
+  return {
+    missingMandatory,
+    missingAnyOfGroups,
+    satisfiedAnyOfDocs,
+    optionalDocs,
+    missingTextFields,
+    matchableDocs,
+    isComplete
+  };
+}
+
 function getRemainingDocs(session) {
-  const required = session.required_docs || [];
-  const collected = session.collected_docs || [];
-  return required.filter((reqDoc) => !collected.some((c) => c.doc_key === reqDoc.key));
+  return computeRemainingRequirements(session).matchableDocs;
+}
+
+export function isOptionalDeclineMessage(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  if (
+    /^(nahi|nahi\s*a+he|naahi|nasel|not\s*available|no|dont\s*have|don't\s*have|skip|available\s*nahi|नाही|नाहीये|नसेल|उपलब्ध\s*नाही)\.?$/i.test(
+      clean
+    )
+  ) {
+    return true;
+  }
+  return /(old\s*pan|marriage\s*cert|lagn\s*patrika|company\s*letter|जुने\s*पॅन|लग्न\s*पत्रिका|मॅरेज|कंपनी\s*लेटर).{0,35}(nahi|naahi|nasel|not\s*available|no|skip|नाही|नसेल)/i.test(
+    clean
+  );
 }
 
 function getEffectiveFee(session) {
@@ -299,22 +365,67 @@ export function formatServiceMenuMessage(services = [], lang = 'mr', customIntro
   );
 }
 
-function formatChecklistMessage(service, session, remainingDocs, lang = 'mr', isInitial = false) {
+function formatRequirementLines(reqState, lang = 'mr', includeOptional = false) {
   const isEn = lang === 'en';
-  const docsToShow = isInitial ? session.required_docs || service.required_docs : remainingDocs;
-  const docLines = docsToShow
-    .map((d, idx) => `   ${idx + 1}. ${isEn ? d.label : d.label_mr || d.label}`)
-    .join('\n');
+  const lines = [];
+  let idx = 1;
+
+  for (const doc of reqState.missingMandatory || []) {
+    lines.push(`   ${idx++}. ${isEn ? doc.label : doc.label_mr || doc.label}`);
+  }
+
+  for (const group of reqState.missingAnyOfGroups || []) {
+    const joined = group
+      .map((d) => (isEn ? d.label : d.label_mr || d.label))
+      .join(isEn ? ' OR ' : ' किंवा ');
+    lines.push(`   ${idx++}. ${joined} ${isEn ? '*(Any 1)*' : '*(कोणतेही एक)*'}`);
+  }
+
+  let body = lines.join('\n');
+
+  if (reqState.missingTextFields?.length > 0) {
+    const tfHeader = isEn ? '📝 *Required Details (Send in Text):*' : '📝 *खालील माहिती मेसेजमध्ये पाठवा:*';
+    const tfLines = reqState.missingTextFields
+      .map((tf) => `   • ${isEn ? tf.label : tf.label_mr || tf.label}`)
+      .join('\n');
+    body = body ? `${body}\n\n${tfHeader}\n${tfLines}` : `${tfHeader}\n${tfLines}`;
+  }
+
+  if (includeOptional && reqState.optionalDocs?.length > 0) {
+    const optHeader = isEn
+      ? '📎 *Optional (If available):*'
+      : '📎 *अतिरिक्त कागदपत्रे (असल्यास पाठवा):*';
+    const optLines = reqState.optionalDocs
+      .map((d) => `   • ${isEn ? d.label : d.label_mr || d.label}`)
+      .join('\n');
+    body = body ? `${body}\n\n${optHeader}\n${optLines}` : `${optHeader}\n${optLines}`;
+  }
+
+  return body;
+}
+
+function formatChecklistMessage(service, session, _unusedRemaining, lang = 'mr', isInitial = false) {
+  const isEn = lang === 'en';
+  const targetSession = isInitial
+    ? {
+        doc_rules: session?.doc_rules || service?.doc_rules,
+        required_docs: session?.required_docs || service?.required_docs,
+        collected_docs: [],
+        extracted_data: {}
+      }
+    : session;
+  const reqState = computeRemainingRequirements(targetSession);
+  const docBody = formatRequirementLines(reqState, lang, isInitial);
   const duration = service?.duration || service?.processing_time || '7-10 working days';
   const feeText = formatFeeSummary(session, lang);
-  const title = formatServiceTitle(service);
+  const title = formatServiceTitle(service || { name: session?.service_name || 'Service' });
 
   if (isEn) {
     return (
       `✅ ${title} selected!\n\n` +
       `💰 *Fee:* ${feeText}\n` +
       `⏳ *Processing Time:* ${duration}\n\n` +
-      `📄 *${isInitial ? 'Required Documents' : 'Remaining Documents'}:*\n${docLines}\n\n` +
+      `📄 *${isInitial ? 'Required Documents' : 'Remaining Documents'}:*\n${docBody}\n\n` +
       `📸 Please send clear photos or PDFs of these documents here.`
     );
   }
@@ -323,14 +434,14 @@ function formatChecklistMessage(service, session, remainingDocs, lang = 'mr', is
     `✅ ${title} सेवा निवडली आहे!\n\n` +
     `💰 *सेवा शुल्क:* ${feeText}\n` +
     `⏳ *कालावधी:* ${duration}\n\n` +
-    `📄 *${isInitial ? 'आवश्यक कागदपत्रे' : 'उर्वरित कागदपत्रे'}:*\n${docLines}\n\n` +
+    `📄 *${isInitial ? 'आवश्यक कागदपत्रे' : 'उर्वरित कागदपत्रे'}:*\n${docBody}\n\n` +
     `📸 कृपया वरील कागदपत्रांचे स्पष्ट फोटो किंवा PDF येथे पाठवा.`
   );
 }
 
 /**
  * Applies the ₹300 Sahamati Patra / Rent Agreement add-on to a customer session idempotently
- * and appends House Owner's Aadhaar Card & Passport Photo to required_docs.
+ * and appends House Owner's Aadhaar Card & Passport Photo to doc_rules.mandatory.
  */
 function applyRentAddon(session) {
   if (Number(session.extra_fee || 0) >= RENT_ADDON_FEE) {
@@ -338,19 +449,28 @@ function applyRentAddon(session) {
   }
 
   const collectedKeys = new Set((session.collected_docs || []).map((c) => c.doc_key));
-  // Remove uncollected electricity bill / address_proof / supporting_proof slots since Sahamati Patra covers them
-  const baseDocs = (session.required_docs || []).filter((d) => {
-    if ((d.key === 'address_proof' || d.key === 'supporting_proof') && !collectedKeys.has(d.key)) {
-      return false;
-    }
-    return true;
+  const addressProofKeys = new Set(['address_proof', 'supporting_proof', 'electricity_bill', 'rent_agreement']);
+  const currentRules = session.doc_rules || {
+    mandatory: session.required_docs || [],
+    any_of: [],
+    optional: [],
+    required_text_fields: []
+  };
+
+  // Remove uncollected address-proof / lightbill slots since Sahamati Patra covers them
+  const nextMandatory = (currentRules.mandatory || []).filter(
+    (d) => !(addressProofKeys.has(d.key) && !collectedKeys.has(d.key))
+  );
+  const nextAnyOf = (currentRules.any_of || []).filter((group) => {
+    const hasCollected = group.some((d) => collectedKeys.has(d.key));
+    if (hasCollected) return true;
+    return !group.some((d) => addressProofKeys.has(d.key));
   });
 
-  const existingKeys = new Set(baseDocs.map((d) => d.key));
-  const mergedDocs = [...baseDocs];
+  const existingKeys = new Set(nextMandatory.map((d) => d.key));
   for (const extraDoc of RENT_EXTRA_DOCS) {
     if (!existingKeys.has(extraDoc.key)) {
-      mergedDocs.push(extraDoc);
+      nextMandatory.push(extraDoc);
     }
   }
 
@@ -360,7 +480,11 @@ function applyRentAddon(session) {
     extra_fee: RENT_ADDON_FEE,
     extra_reason: 'Sahamati Patra / Rent Agreement Add-on',
     service_fee: baseFee + RENT_ADDON_FEE,
-    required_docs: mergedDocs
+    doc_rules: {
+      ...currentRules,
+      mandatory: nextMandatory,
+      any_of: nextAnyOf
+    }
   });
 }
 
@@ -370,12 +494,63 @@ function mergeExtractedData(existing = {}, incoming = {}, docKey) {
     id_number: existing.id_number || incoming.id_number || null,
     dob: existing.dob || incoming.dob || null,
     address: existing.address || incoming.address || null,
+    text_fields: { ...(existing.text_fields || {}) },
     by_doc: { ...(existing.by_doc || {}) }
   };
   if (docKey) {
     merged.by_doc[docKey] = incoming;
   }
   return merged;
+}
+
+function mergeTextFields(existing = {}, incomingTextFields = {}) {
+  const prev = existing?.text_fields || {};
+  const nextTextFields = { ...prev };
+  let changed = false;
+
+  for (const k of ['shop_name', 'shop_address', 'business_details']) {
+    const val = incomingTextFields?.[k];
+    if (val && String(val).trim()) {
+      nextTextFields[k] = String(val).trim();
+      changed = true;
+    }
+  }
+
+  return {
+    changed,
+    extracted_data: {
+      ...existing,
+      text_fields: nextTextFields
+    }
+  };
+}
+
+/**
+ * Triggers the Two-Step Sequential Document Verification confirmation + 2s delay + Payment QR dispatch.
+ */
+async function triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName) {
+  const lang = session.preferred_lang || 'mr';
+  if (session.state !== 'AWAITING_PAYMENT') {
+    session = updateSession(phone, { state: 'AWAITING_PAYMENT' });
+  }
+
+  const verifiedName =
+    session.extracted_data?.full_name || session.customer_name || pushName || 'ग्राहक';
+  const verifiedMsg =
+    lang === 'en'
+      ? `✅ *Documents Verified Successfully!*\n` +
+        `👤 *Name:* ${verifiedName}\n` +
+        `📄 *Service:* ${session.service_name}\n` +
+        `All required documents are complete.`
+      : `✅ *कागदपत्रे यशस्वीरित्या तपासली गेली आहेत (Documents Verified)!*\n` +
+        `👤 *नाव:* ${verifiedName}\n` +
+        `📄 *सेवा:* ${session.service_name}\n` +
+        `सर्व आवश्यक कागदपत्रे पूर्ण आहेत.`;
+
+  await safeSendText(sock, jid, verifiedMsg, phone);
+  await new Promise((r) => setTimeout(r, 2000));
+  await sendPaymentQrPrompt(sock, jid, session);
+  return session;
 }
 
 function isAskingForPaymentQr(text, textAiResult) {
@@ -981,14 +1156,14 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
               extra_fee: 0,
               extra_reason: null,
               service_fee: picked.fee,
-              required_docs: picked.required_docs,
+              doc_rules: picked.doc_rules,
               collected_docs: [],
               extracted_data: {}
             });
             await safeSendText(
               sock,
               jid,
-              formatChecklistMessage(picked, session, session.required_docs, langNow, true),
+              formatChecklistMessage(picked, session, null, langNow, true),
               phone
             );
             return;
@@ -1004,6 +1179,37 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
           return;
         }
       }
+    }
+
+    // Fast deterministic handling when customer declines an optional doc ("nahi" / "not available" / "skip")
+    if (
+      session.service_id &&
+      (session.state === 'SERVICE_SELECTED' || session.state === 'COLLECTING_DOCS') &&
+      mediaItems.length === 0 &&
+      isOptionalDeclineMessage(combinedText)
+    ) {
+      const langNow = session.preferred_lang || 'mr';
+      const reqState = computeRemainingRequirements(session);
+      if (reqState.isComplete) {
+        const ackMsg =
+          langNow === 'en'
+            ? '👍 No problem! We can proceed without the optional document.'
+            : '👍 काही हरकत नाही! वैकल्पिक कागदपत्राशिवाय आम्ही प्रक्रिया पुढे नेत आहोत.';
+        await safeSendText(sock, jid, ackMsg, phone);
+        await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName);
+        return;
+      }
+      const ackPrefix =
+        langNow === 'en'
+          ? '👍 No problem! That optional document is not required.\n\n'
+          : '👍 काही हरकत नाही! ते वैकल्पिक कागदपत्र आवश्यक नाही.\n\n';
+      const remainingBody = formatRequirementLines(reqState, langNow, false);
+      const stillNeededMsg =
+        langNow === 'en'
+          ? `${ackPrefix}📄 *Still Needed (${session.service_name}):*\n${remainingBody}`
+          : `${ackPrefix}📄 *उर्वरित आवश्यक बाबी (${session.service_name}):*\n${remainingBody}`;
+      await safeSendText(sock, jid, stillNeededMsg, phone);
+      return;
     }
 
     try {
@@ -1036,10 +1242,23 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
             extra_fee: 0,
             extra_reason: null,
             service_fee: service.fee,
-            required_docs: service.required_docs,
+            doc_rules: service.doc_rules,
             collected_docs: [],
             extracted_data: {}
           });
+        }
+      }
+
+      // Merge any required business/shop text details extracted by Gemini (Shop Act / Udyam Aadhaar)
+      let extractedTextChanged = false;
+      if (textAiResult.extracted_text_fields && session.service_id) {
+        const mergedTf = mergeTextFields(
+          session.extracted_data,
+          textAiResult.extracted_text_fields
+        );
+        extractedTextChanged = mergedTf.changed;
+        if (mergedTf.changed) {
+          session = updateSession(phone, { extracted_data: mergedTf.extracted_data });
         }
       }
 
@@ -1049,13 +1268,12 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         session = applyRentAddon(session);
         if (prevExtra === 0 && mediaItems.length === 0) {
           const service = getServiceById(session.service_id);
-          const remainingDocs = getRemainingDocs(session);
           const addonHeader =
             lang === 'en'
               ? `🏠 *Rent / Missing Address Proof Add-on Applied:*\nAbhimex Multiservices will prepare a *Sahamati Patra / Rent Agreement* for *+₹${RENT_ADDON_FEE}*.\n`
               : `🏠 *भाडेकरार / सहमती पत्र सेवा जोडली आहे:*\nतुमच्याकडे लाईट बिल किंवा पत्त्याचा पुरावा नसल्यामुळे अभिमेक्स मल्टीसर्व्हिसेस *सहमती पत्र / भाडे करार* तयार करून देईल (अतिरिक्त शुल्क *+₹${RENT_ADDON_FEE}*).\n`;
           const checklist = service
-            ? formatChecklistMessage(service, session, remainingDocs, lang, false)
+            ? formatChecklistMessage(service, session, null, lang, false)
             : '';
           await safeSendText(sock, jid, `${addonHeader}\n${checklist}`.trim(), phone);
           return;
@@ -1067,6 +1285,67 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         if (session.state === 'AWAITING_PAYMENT' && isAskingForPaymentQr(combinedText, textAiResult)) {
           await sendPaymentQrPrompt(sock, jid, session);
           return;
+        }
+
+        // Handle customer saying an optional doc is unavailable via Gemini detection
+        if (
+          textAiResult.optional_declined &&
+          session.service_id &&
+          (session.state === 'SERVICE_SELECTED' || session.state === 'COLLECTING_DOCS')
+        ) {
+          const reqState = computeRemainingRequirements(session);
+          if (reqState.isComplete) {
+            const ackMsg =
+              lang === 'en'
+                ? '👍 No problem! We can proceed without the optional document.'
+                : '👍 काही हरकत नाही! वैकल्पिक कागदपत्राशिवाय आम्ही प्रक्रिया पुढे नेत आहोत.';
+            await safeSendText(sock, jid, ackMsg, phone);
+            await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName);
+            return;
+          }
+          const ackPrefix =
+            lang === 'en'
+              ? '👍 No problem! That optional document is not required.\n\n'
+              : '👍 काही हरकत नाही! ते वैकल्पिक कागदपत्र आवश्यक नाही.\n\n';
+          const remainingBody = formatRequirementLines(reqState, lang, false);
+          await safeSendText(
+            sock,
+            jid,
+            lang === 'en'
+              ? `${ackPrefix}📄 *Still Needed (${session.service_name}):*\n${remainingBody}`
+              : `${ackPrefix}📄 *उर्वरित आवश्यक बाबी (${session.service_name}):*\n${remainingBody}`,
+            phone
+          );
+          return;
+        }
+
+        // If text details completed all remaining requirements for an active doc-collection session -> dispatch QR!
+        if (
+          session.service_id &&
+          (session.state === 'SERVICE_SELECTED' || session.state === 'COLLECTING_DOCS') &&
+          textAiResult.intent !== 'SELECT_SERVICE' &&
+          textAiResult.intent !== 'CHECK_STATUS'
+        ) {
+          const reqAfterText = computeRemainingRequirements(session);
+          if (reqAfterText.isComplete) {
+            await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName);
+            return;
+          }
+          if (extractedTextChanged) {
+            const service = getServiceById(session.service_id, { includeInactive: true });
+            const remainingBody = formatRequirementLines(reqAfterText, lang, false);
+            const feeText = formatFeeSummary(session, lang);
+            const duration = service?.duration || '7-10 working days';
+            await safeSendText(
+              sock,
+              jid,
+              lang === 'en'
+                ? `✅ Details saved!\n\n📄 *Still Needed (${session.service_name} — ${feeText}, ${duration}):*\n${remainingBody}`
+                : `✅ माहिती नोंदवली आहे!\n\n📄 *उर्वरित आवश्यक बाबी (${session.service_name} — ${feeText}, ${duration}):*\n${remainingBody}`,
+              phone
+            );
+            return;
+          }
         }
 
         if (textAiResult.intent === 'UNLISTED_SERVICE' || (session.menu_step === 'OTHER_SERVICE_PROMPT' && textAiResult.intent !== 'SELECT_SERVICE' && textAiResult.intent !== 'CHECK_STATUS')) {
@@ -1118,7 +1397,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
             await safeSendText(
               sock,
               jid,
-              formatChecklistMessage(service, session, session.required_docs, lang, true),
+              formatChecklistMessage(service, session, null, lang, true),
               phone
             );
             return;
@@ -1131,12 +1410,12 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
             return;
           }
           const service = getServiceById(session.service_id);
-          const remainingDocs = getRemainingDocs(session);
-          if (service && remainingDocs.length > 0) {
+          const reqState = computeRemainingRequirements(session);
+          if (service && !reqState.isComplete) {
             await safeSendText(
               sock,
               jid,
-              formatChecklistMessage(service, session, remainingDocs, lang, false),
+              formatChecklistMessage(service, session, null, lang, false),
               phone
             );
             return;
@@ -1228,7 +1507,8 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
       continue;
     }
 
-    const remainingDocs = getRemainingDocs(session);
+    const reqState = computeRemainingRequirements(session);
+    const remainingDocs = reqState.matchableDocs;
     if (remainingDocs.length === 0) break;
 
     try {
@@ -1348,12 +1628,14 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         docResult.extracted_fields || {},
         validKey
       );
-      const nextRemaining = (session.required_docs || []).filter(
-        (reqDoc) => !updatedCollected.some((c) => c.doc_key === reqDoc.key)
-      );
+      const nextReqState = computeRemainingRequirements({
+        ...session,
+        collected_docs: updatedCollected,
+        extracted_data: updatedExtracted
+      });
 
       session = updateSession(phone, {
-        state: nextRemaining.length === 0 ? 'AWAITING_PAYMENT' : 'COLLECTING_DOCS',
+        state: nextReqState.isComplete ? 'AWAITING_PAYMENT' : 'COLLECTING_DOCS',
         customer_name: updatedExtracted.full_name || session.customer_name || pushName,
         collected_docs: updatedCollected,
         extracted_data: updatedExtracted
@@ -1372,30 +1654,15 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
     return;
   }
 
-  const finalRemaining = getRemainingDocs(session);
+  const finalReq = computeRemainingRequirements(session);
 
   // Two-Step Sequential Document Verification & Payment QR Dispatch
-  if (finalRemaining.length === 0) {
-    const verifiedName =
-      session.extracted_data?.full_name || session.customer_name || pushName || 'ग्राहक';
-    const verifiedMsg =
-      lang === 'en'
-        ? `✅ *Documents Verified Successfully!*\n` +
-          `👤 *Name:* ${verifiedName}\n` +
-          `📄 *Service:* ${session.service_name}\n` +
-          `All required documents are complete.`
-        : `✅ *कागदपत्रे यशस्वीरित्या तपासली गेली आहेत (Documents Verified)!*\n` +
-          `👤 *नाव:* ${verifiedName}\n` +
-          `📄 *सेवा:* ${session.service_name}\n` +
-          `सर्व आवश्यक कागदपत्रे पूर्ण आहेत.`;
-
-    await safeSendText(sock, jid, verifiedMsg, phone);
-    await new Promise((r) => setTimeout(r, 2000));
-    await sendPaymentQrPrompt(sock, jid, session);
+  if (finalReq.isComplete) {
+    await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName);
     return;
   }
 
-  // Otherwise build ONE consolidated status reply for the entire batch
+  // Otherwise build ONE consolidated status reply for the entire batch (never include optional docs here)
   const parts = [];
   if (acceptedSummary.length > 0) {
     parts.push(
@@ -1419,16 +1686,14 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
     );
   }
 
-  const remainingLines = finalRemaining
-    .map((d, i) => `${i + 1}. ${lang === 'en' ? d.label : d.label_mr || d.label}`)
-    .join('\n');
+  const remainingBody = formatRequirementLines(finalReq, lang, false);
   const feeText = formatFeeSummary(session, lang);
   const duration = service?.duration || '7-10 working days';
 
   parts.push(
     lang === 'en'
-      ? `📄 *Still Needed (${session.service_name} — ${feeText}, ${duration}):*\n${remainingLines}`
-      : `📄 *उर्वरित आवश्यक कागदपत्रे (${session.service_name} — ${feeText}, ${duration}):*\n${remainingLines}`
+      ? `📄 *Still Needed (${session.service_name} — ${feeText}, ${duration}):*\n${remainingBody}`
+      : `📄 *उर्वरित आवश्यक कागदपत्रे (${session.service_name} — ${feeText}, ${duration}):*\n${remainingBody}`
   );
 
   await safeSendText(sock, jid, parts.join('\n\n'), phone);

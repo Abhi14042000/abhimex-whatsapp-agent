@@ -254,10 +254,29 @@ export async function processTextEnquiry({ message, session, isStaff = false }) 
   const isNewSession = session.state === 'IDLE' && !session.service_id;
   const { merchantName, merchantUpi, bankDetails } = getConfiguredMerchantInfo();
 
+  const formatServiceDocsSummary = (s) => {
+    const rules = s.doc_rules || { mandatory: s.required_docs || [], any_of: [], optional: [], required_text_fields: [] };
+    const parts = [];
+    if (rules.mandatory?.length) {
+      parts.push(`Mandatory: [${rules.mandatory.map((d) => d.label).join(', ')}]`);
+    }
+    if (rules.any_of?.length) {
+      rules.any_of.forEach((grp, idx) => {
+        parts.push(`OR-Group-${idx + 1} (Any 1): [${grp.map((d) => d.label).join(' OR ')}]`);
+      });
+    }
+    if (rules.optional?.length) {
+      parts.push(`Optional (If available, never demand): [${rules.optional.map((d) => d.label).join(', ')}]`);
+    }
+    if (rules.required_text_fields?.length) {
+      parts.push(`Required Text Details: [${rules.required_text_fields.map((d) => d.label).join(', ')}]`);
+    }
+    return parts.join(' | ');
+  };
+
   const catalogLines = activeServices
     .map((s) => {
-      const docs = (s.required_docs || []).map((d) => d.label).join(', ');
-      return `- ${s.service_key}: ${s.name} (${s.name_mr}) | Fee: ₹${s.fee} | Duration: ${s.duration} | Docs: [${docs}]${s.notes ? ` | Note: ${s.notes}` : ''}`;
+      return `- ${s.service_key}: ${s.name} (${s.name_mr}) | Fee: ₹${s.fee} | Duration: ${s.duration} | ${formatServiceDocsSummary(s)}${s.notes ? ` | Note: ${s.notes}` : ''}`;
     })
     .join('\n');
 
@@ -280,6 +299,13 @@ export async function processTextEnquiry({ message, session, isStaff = false }) 
 - If the sender asks about an application/order status (e.g., "status kay ahe", "maza form tayar jhala ka", "status check", "status", "check status", "certificate kadhi milnar", or sends a Receipt No like "1005" / "#1005", Token No, or Order ID like "ABX-20261211-6110"), set intent="CHECK_STATUS".
 - Extract any 10/12-digit mobile number, Receipt No (e.g. "1005"), Token No, Order ID ("ABX-..."), OR customer name mentioned for lookup into lookup_query (e.g., "status check Rahul" -> lookup_query="Rahul"; "status 1005" -> lookup_query="1005"; "status check" alone -> lookup_query=null).${isStaff ? '\n- NOTE: Sender is an Abhimex Office/Staff member.' : ''}`;
 
+  const strictDocGuardrail =
+    `STRICT DOCUMENT CHECKLIST & OPTIONAL/OR-GROUP RULES:
+- NEVER ask for Optional ("If available") documents as mandatory or block payment on them.
+- For any OR-Group (Any 1 required), once ANY ONE document in that group has been received, that group is COMPLETE — NEVER ask for the other alternatives in that group.
+- If the customer says an optional document is not available ("nahi", "nasel", "not available", "don't have", "skip"), set optional_declined=true and acknowledge positively without insisting on it.
+- If the selected service requires text details (Shop Name, Shop Address, Business Details) and the customer sends them in text, extract them into extracted_text_fields.`;
+
   let systemInstruction;
   if (isNewSession) {
     systemInstruction = `WhatsApp assistant for Abhimex Multiservices (Dhayari, Pune).
@@ -287,25 +313,34 @@ Active Services:\n${catalogLines}
 Rules:
 - Reply in Marathi (Devanagari) if user writes Marathi/Roman-Marathi or ambiguous greeting ("Hi","Hello","Namaskar"); reply in English if user writes clear English.
 - On greetings/info: set intent="GREETING_OR_INFO".
-- Whenever customer asks about or selects a service that IS in Active Services, set intent="SELECT_SERVICE", selected_service_id to its exact service_key, and clearly state Service Fee (₹), Processing Duration, and Required Documents list using clean line breaks.
+- Whenever customer asks about or selects a service that IS in Active Services, set intent="SELECT_SERVICE", selected_service_id to its exact service_key, and clearly state Service Fee (₹), Processing Duration, and Required Documents list (clearly separating Mandatory, Any-1 OR choices, and Optional "if available") using clean line breaks.
 - If customer requests a government/documentation service that is NOT in Active Services (e.g. Passport, Visa, ITR, Marriage Certificate, etc. unless listed above), set intent="UNLISTED_SERVICE" and selected_service_id=null. NEVER guess fees for unlisted services.
+${strictDocGuardrail}
 ${statusCheckRule}
 ${rentRule}
 ${paymentAntiHallucinationRule}`;
   } else {
-    const remainingDocs = (session.required_docs || [])
-      .filter((reqDoc) => !(session.collected_docs || []).some((c) => c.doc_key === reqDoc.key))
-      .map((d) => d.label);
+    const rules = session.doc_rules || { mandatory: session.required_docs || [], any_of: [], optional: [], required_text_fields: [] };
+    const collectedKeys = new Set((session.collected_docs || []).map((c) => c.doc_key).filter(Boolean));
+    const missingMandatory = (rules.mandatory || []).filter((d) => !collectedKeys.has(d.key)).map((d) => d.label);
+    const missingAnyOf = (rules.any_of || [])
+      .filter((grp) => grp.length > 0 && !grp.some((d) => collectedKeys.has(d.key)))
+      .map((grp) => grp.map((d) => d.label).join(' OR '));
+    const savedTextFields = session.extracted_data?.text_fields || {};
+    const missingTextFields = (rules.required_text_fields || [])
+      .filter((tf) => !savedTextFields[tf.key] || !String(savedTextFields[tf.key]).trim())
+      .map((tf) => tf.label);
 
     const totalFee = Number(session.base_fee || session.service_fee || 0) + Number(session.extra_fee || 0);
 
     systemInstruction = `WhatsApp assistant for Abhimex Multiservices (Dhayari, Pune).
 Active Services:\n${catalogLines}
-Current Session: state=${session.state}, service=${session.service_name || 'None'} (${session.service_id || 'None'}), base_fee=₹${session.base_fee || 0}, extra_fee=₹${session.extra_fee || 0}, total_fee=₹${totalFee}, remaining_docs=${JSON.stringify(remainingDocs)}, lang=${session.preferred_lang || 'mr'}.
+Current Session: state=${session.state}, service=${session.service_name || 'None'} (${session.service_id || 'None'}), base_fee=₹${session.base_fee || 0}, extra_fee=₹${session.extra_fee || 0}, total_fee=₹${totalFee}, missing_mandatory=${JSON.stringify(missingMandatory)}, missing_any_of_groups=${JSON.stringify(missingAnyOf)}, missing_text_fields=${JSON.stringify(missingTextFields)}, lang=${session.preferred_lang || 'mr'}.
 Rules:
 - Match customer language ("mr" Marathi Devanagari or "en" English).
 - Intents: SELECT_SERVICE (set selected_service_id to service_key), UNLISTED_SERVICE (requested service not in Active Services; never guess fee), CHECK_STATUS (checking submitted/paid application status or sending ABX-... / Receipt No), STATUS_CHECK (asking which docs/payment are pending in current session), GREETING_OR_INFO, RESET_SESSION (cancel/restart), GENERAL_QUERY.
 - Always state exact Fee (₹), Duration, and Required Documents with clean WhatsApp line breaks.
+${strictDocGuardrail}
 ${statusCheckRule}
 ${rentRule}
 ${paymentAntiHallucinationRule}`;
@@ -345,6 +380,19 @@ ${paymentAntiHallucinationRule}`;
         type: Type.BOOLEAN,
         description: 'True if customer asks for QR code, payment link, scanner, or UPI ID to pay.'
       },
+      optional_declined: {
+        type: Type.BOOLEAN,
+        description: 'True if customer states an optional document (e.g. Old PAN, Marriage Certificate, Company Letter) is not available or wants to skip it.'
+      },
+      extracted_text_fields: {
+        type: Type.OBJECT,
+        properties: {
+          shop_name: { type: Type.STRING, nullable: true },
+          shop_address: { type: Type.STRING, nullable: true },
+          business_details: { type: Type.STRING, nullable: true }
+        },
+        required: ['shop_name', 'shop_address', 'business_details']
+      },
       customer_name_if_mentioned: {
         type: Type.STRING,
         nullable: true
@@ -361,6 +409,8 @@ ${paymentAntiHallucinationRule}`;
       'lookup_query',
       'needs_rent_addon',
       'wants_payment_qr',
+      'optional_declined',
+      'extracted_text_fields',
       'customer_name_if_mentioned',
       'reply_message'
     ]
@@ -383,14 +433,15 @@ export async function verifyUploadedDocument({ filePath, mimeType, caption, sess
 
   const systemInstruction = `Document verification AI for Abhimex Multiservices (Dhayari, Pune).
 Service: "${session.service_name || 'citizen service'}".
-Remaining required docs: ${JSON.stringify(remainingDocs.map((d) => ({ key: d.key, label: d.label, hints: d.hints })))}
+Accepted document slots: ${JSON.stringify(remainingDocs.map((d) => ({ key: d.key, label: d.label, hints: d.hints, optional: Boolean(d.isOptional) })))}
 Tasks:
-1. Check is_clear (false if blurry, cut off, dark, or unreadable; explain in quality_issue).
-2. Identify detected_doc_type (e.g. "Aadhaar Card", "PAN Card", "Electricity Bill", "Ration Card", "School Leaving Certificate", "Salary Slip", "Passport Size Photo", "House Owner Aadhaar Card", "House Owner Passport Photo", "UPI Payment Screenshot", "Unknown").
+1. Check is_clear (false if blurry, cut off, dark, or unreadable; explain in quality_issue). Note: a handwritten Signature on white paper and a clear Shop storefront/interior photo ARE valid documents if readable/clear.
+2. Identify detected_doc_type (e.g. "Aadhaar Card", "HOF Aadhaar Card", "PAN Card", "Old PAN Card", "Electricity Bill", "Voter ID", "Birth Certificate", "Passport Size Photo", "Signature", "Shop Photo", "Shop Act Licence", "Udyam Aadhaar", "Rent Agreement", "Lagn Patrika / Marriage Certificate", "Company Letter", "New Name Proof / Gazette Proof", "Ration Card", "School Leaving Certificate", "Salary Slip", "House Owner Aadhaar Card", "House Owner Passport Photo", "UPI Payment Screenshot", "Unknown").
 3. Set is_payment_screenshot=true if this is a UPI payment receipt.
-4. Set matched_doc_key to ONE key from remaining required docs if clear & matching, else null.
-   - If both applicant Aadhaar and house_owner_aadhaar / owner_aadhaar / tenant_aadhaar exist, use caption ("${caption || ''}") if present, otherwise match applicant's own aadhaar_card first, or owner/tenant slot if aadhaar_card is already collected.
-   - Same for passport_photo vs house_owner_photo.
+4. Set matched_doc_key to ONE key from Accepted document slots if clear & matching, else null.
+   - If both applicant Aadhaar ("aadhaar_card") and "hof_aadhaar_card" / "house_owner_aadhaar" / "new_name_proof" exist, use caption ("${caption || ''}") if present, otherwise match applicant's own aadhaar_card first, or HOF/owner/new-name slot if aadhaar_card is already collected.
+   - Same for passport_photo vs house_owner_photo, and pan_card vs old_pan_card.
+   - Shop Act Licence certificate matches "shop_act_licence"; Udyam Registration certificate matches "udyam_aadhaar".
 5. Extract full_name, id_number, dob, address (null if absent).
 6. Write polite reply_message in ${lang === 'en' ? 'English' : 'Marathi (Devanagari)'}.`;
 

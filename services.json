@@ -7,32 +7,417 @@
   },
   "services": [
     {
+      "id": "aadhaar_address_change",
+      "name": "Aadhaar Card Address Change",
+      "name_mr": "आधार कार्ड पत्ता बदल (Aadhaar Address Change)",
+      "fee": 350,
+      "processing_time": "7-8 Days",
+      "aliases": ["aadhaar", "aadhar", "aadhaar update", "address change", "aadhar address", "आधार", "आधार अपडेट", "पत्ता बदल"],
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar Card", "UIDAI", "आधार कार्ड"]
+          }
+        ],
+        "any_of": [
+          [
+            {
+              "key": "hof_aadhaar_card",
+              "label": "HOF Aadhaar Card",
+              "label_mr": "कुटुंब प्रमुखाचे आधार कार्ड (HOF Aadhaar)",
+              "hints": ["HOF Aadhaar Card", "Head of Family Aadhaar", "Father Aadhaar", "Husband Aadhaar"]
+            },
+            {
+              "key": "electricity_bill",
+              "label": "Electricity Bill (Lightbill)",
+              "label_mr": "लाईट बिल (Electricity Bill)",
+              "hints": ["Electricity Bill", "Lightbill", "MSEDCL", "लाईट बिल"]
+            },
+            {
+              "key": "voter_id",
+              "label": "Voter ID",
+              "label_mr": "मतदान कार्ड (Voter ID)",
+              "hints": ["Voter ID", "Election Card", "EPIC", "मतदान कार्ड"]
+            }
+          ]
+        ],
+        "optional": [],
+        "required_text_fields": []
+      }
+    },
+    {
+      "id": "new_pan_card",
+      "name": "New or Correction PAN Card",
+      "name_mr": "नवीन किंवा दुरुस्ती पॅन कार्ड (New / Correction PAN Card)",
+      "fee": 400,
+      "processing_time": "New: 15-20 Days, Correction: 20-25 Days",
+      "aliases": ["pan", "pan card", "new pan", "pan correction", "पॅन", "पॅन कार्ड", "नवीन पॅन"],
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar Card", "UIDAI"]
+          },
+          {
+            "key": "passport_photo",
+            "label": "Passport Size Photo",
+            "label_mr": "२ पासपोर्ट साईझ फोटो (फोटोचा १ स्पष्ट फोटो पाठवा)",
+            "hints": ["Passport Size Photo", "Portrait Photograph", "Face Photo"]
+          },
+          {
+            "key": "signature",
+            "label": "Signature",
+            "label_mr": "सही (पांढऱ्या कागदावर सहीचा फोटो)",
+            "hints": ["Signature", "Handwritten signature on white paper", "Sign"]
+          }
+        ],
+        "any_of": [
+          [
+            {
+              "key": "birth_certificate",
+              "label": "Birth Certificate",
+              "label_mr": "जन्म दाखला (Birth Certificate)",
+              "hints": ["Birth Certificate", "जन्म दाखला"]
+            },
+            {
+              "key": "voter_id",
+              "label": "Voter ID",
+              "label_mr": "मतदान कार्ड (Voter ID)",
+              "hints": ["Voter ID", "Election Card", "EPIC"]
+            }
+          ]
+        ],
+        "optional": [
+          {
+            "key": "old_pan_card",
+            "label": "Old PAN Card (If available)",
+            "label_mr": "जुने पॅन कार्ड (असल्यास पाठवा / If available)",
+            "hints": ["Old PAN Card", "PAN Card"]
+          }
+        ],
+        "required_text_fields": []
+      }
+    },
+    {
+      "id": "gazette_name_change",
+      "name": "Gazette Certificate",
+      "name_mr": "राजपत्र / नाव बदल दाखला (Gazette Certificate)",
+      "fee": 1800,
+      "processing_time": "15-20 Days",
+      "aliases": ["gazette", "name change", "rajpatra", "राजपत्र", "नाव बदल", "गॅझेट"],
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar Card", "UIDAI"]
+          },
+          {
+            "key": "new_name_proof",
+            "label": "New Name Proof (Husband Aadhaar Card / Gazette Proof)",
+            "label_mr": "नवीन नावाचा पुरावा (पतीचे आधार कार्ड / गॅझेट पुरावा)",
+            "hints": ["Husband Aadhaar Card", "New Name Proof", "Gazette Proof", "Aadhaar Card"]
+          },
+          {
+            "key": "passport_photo",
+            "label": "Passport Size Photo",
+            "label_mr": "पासपोर्ट साईझ फोटो",
+            "hints": ["Passport Size Photo", "Portrait Photograph"]
+          }
+        ],
+        "any_of": [],
+        "optional": [
+          {
+            "key": "marriage_certificate",
+            "label": "Lagn Patrika / Marriage Certificate (If available)",
+            "label_mr": "लग्न पत्रिका / मॅरेज सर्टिफिकेट (असल्यास पाठवा / If available)",
+            "hints": ["Marriage Certificate", "Lagn Patrika", "Wedding Invitation", "लग्न पत्रिका"]
+          }
+        ],
+        "required_text_fields": []
+      }
+    },
+    {
+      "id": "two_wheeler_licence",
+      "name": "2 Wheeler Licence",
+      "name_mr": "२-चाकी ड्रायव्हिंग लायसन्स (2 Wheeler Licence)",
+      "fee": 2500,
+      "processing_time": "45 Days",
+      "aliases": ["2 wheeler", "two wheeler", "bike licence", "driving licence", "dl", "rto", "लायसन्स", "ड्रायव्हिंग"],
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar Card", "UIDAI"]
+          },
+          {
+            "key": "signature",
+            "label": "Signature",
+            "label_mr": "सही (पांढऱ्या कागदावर सहीचा फोटो)",
+            "hints": ["Signature", "Handwritten signature on paper", "Sign"]
+          },
+          {
+            "key": "passport_photo",
+            "label": "Passport Size Photo",
+            "label_mr": "पासपोर्ट साईझ फोटो",
+            "hints": ["Passport Size Photo", "Portrait Photograph"]
+          }
+        ],
+        "any_of": [],
+        "optional": [],
+        "required_text_fields": []
+      }
+    },
+    {
+      "id": "food_licence",
+      "name": "Food Licence",
+      "name_mr": "फूड लायसन्स (FSSAI Food Licence)",
+      "fee": 700,
+      "processing_time": "1-2 Days (₹700/year)",
+      "aliases": ["food", "fssai", "food licence", "food license", "फूड लायसन्स"],
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar Card", "UIDAI"]
+          },
+          {
+            "key": "pan_card",
+            "label": "PAN Card",
+            "label_mr": "पॅन कार्ड",
+            "hints": ["PAN Card", "Income Tax Department"]
+          },
+          {
+            "key": "passport_photo",
+            "label": "Passport Size Photo",
+            "label_mr": "पासपोर्ट साईझ फोटो",
+            "hints": ["Passport Size Photo", "Portrait Photograph"]
+          }
+        ],
+        "any_of": [
+          [
+            {
+              "key": "shop_act_licence",
+              "label": "Shop Act Licence",
+              "label_mr": "शॉप अ‍ॅक्ट लायसन्स (Shop Act Licence)",
+              "hints": ["Shop Act Licence", "Gumasta", "Form F", "Intimation Receipt"]
+            },
+            {
+              "key": "udyam_aadhaar",
+              "label": "Udyam Aadhaar",
+              "label_mr": "उद्यम आधार (Udyam Aadhaar)",
+              "hints": ["Udyam Aadhaar", "Udyam Registration Certificate", "MSME"]
+            }
+          ]
+        ],
+        "optional": [],
+        "required_text_fields": []
+      }
+    },
+    {
+      "id": "police_verification",
+      "name": "Police Verification",
+      "name_mr": "पोलीस व्हेरिफिकेशन / चारित्र्य दाखला (Police Verification)",
+      "fee": 500,
+      "processing_time": "30 Days",
+      "aliases": ["police", "pcc", "police verification", "character certificate", "पोलीस व्हेरिफिकेशन"],
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar Card", "UIDAI"]
+          },
+          {
+            "key": "pan_card",
+            "label": "PAN Card",
+            "label_mr": "पॅन कार्ड",
+            "hints": ["PAN Card", "Income Tax Department"]
+          },
+          {
+            "key": "passport_photo",
+            "label": "Passport Size Photo",
+            "label_mr": "पासपोर्ट साईझ फोटो",
+            "hints": ["Passport Size Photo", "Portrait Photograph"]
+          },
+          {
+            "key": "signature",
+            "label": "Signature",
+            "label_mr": "सही (पांढऱ्या कागदावर सहीचा फोटो)",
+            "hints": ["Signature", "Handwritten signature", "Sign"]
+          }
+        ],
+        "any_of": [
+          [
+            {
+              "key": "electricity_bill",
+              "label": "Electricity Bill (Lightbill)",
+              "label_mr": "लाईट बिल (Electricity Bill)",
+              "hints": ["Electricity Bill", "Lightbill", "MSEDCL"]
+            },
+            {
+              "key": "rent_agreement",
+              "label": "Rent Agreement",
+              "label_mr": "भाडे करार (Rent Agreement)",
+              "hints": ["Rent Agreement", "Leave and License", "भाडे करार"]
+            },
+            {
+              "key": "voter_id",
+              "label": "Voter ID",
+              "label_mr": "मतदान कार्ड (Voter ID)",
+              "hints": ["Voter ID", "Election Card", "EPIC"]
+            }
+          ]
+        ],
+        "optional": [
+          {
+            "key": "company_letter",
+            "label": "Company Letter (If available)",
+            "label_mr": "कंपनीचे पत्र (असल्यास पाठवा / If available)",
+            "hints": ["Company Letter", "Employer Verification Letter", "Offer Letter", "Request Letter"]
+          }
+        ],
+        "required_text_fields": []
+      }
+    },
+    {
+      "id": "shop_act_licence",
+      "name": "Shop Act Licence",
+      "name_mr": "शॉप अ‍ॅक्ट लायसन्स / गुमास्ता (Shop Act Licence)",
+      "fee": 500,
+      "processing_time": "1-2 Days",
+      "aliases": ["shop act", "gumasta", "shop licence", "shop license", "शॉप अ‍ॅक्ट", "गुमास्ता"],
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar Card", "UIDAI"]
+          },
+          {
+            "key": "shop_photo",
+            "label": "Shop Photo",
+            "label_mr": "दुकानाचा फोटो (नावाच्या बोर्डसह)",
+            "hints": ["Shop Photo", "Storefront Photo", "Shop Banner Photo"]
+          },
+          {
+            "key": "passport_photo",
+            "label": "Passport Size Photo",
+            "label_mr": "पासपोर्ट साईझ फोटो",
+            "hints": ["Passport Size Photo", "Portrait Photograph"]
+          },
+          {
+            "key": "signature",
+            "label": "Signature",
+            "label_mr": "सही (पांढऱ्या कागदावर सहीचा फोटो)",
+            "hints": ["Signature", "Handwritten signature", "Sign"]
+          }
+        ],
+        "any_of": [],
+        "optional": [],
+        "required_text_fields": [
+          { "key": "shop_name", "label": "Shop Name", "label_mr": "दुकानाचे नाव (Shop Name)" },
+          { "key": "shop_address", "label": "Shop Address", "label_mr": "दुकानाचा पत्ता (Shop Address)" },
+          { "key": "business_details", "label": "Business Details", "label_mr": "व्यवसायाचा प्रकार / माहिती (Business Details)" }
+        ]
+      }
+    },
+    {
+      "id": "udyam_aadhaar",
+      "name": "Udyam Aadhaar",
+      "name_mr": "उद्यम आधार नोंदणी (Udyam Aadhaar)",
+      "fee": 500,
+      "processing_time": "1-2 Days",
+      "aliases": ["udyam", "udyam aadhaar", "msme", "उद्यम आधार", "उद्यम"],
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar Card", "UIDAI"]
+          },
+          {
+            "key": "shop_photo",
+            "label": "Shop Photo",
+            "label_mr": "दुकानाचा / ऑफिसचा फोटो",
+            "hints": ["Shop Photo", "Storefront Photo", "Office Photo"]
+          },
+          {
+            "key": "passport_photo",
+            "label": "Passport Size Photo",
+            "label_mr": "पासपोर्ट साईझ फोटो",
+            "hints": ["Passport Size Photo", "Portrait Photograph"]
+          },
+          {
+            "key": "signature",
+            "label": "Signature",
+            "label_mr": "सही (पांढऱ्या कागदावर सहीचा फोटो)",
+            "hints": ["Signature", "Handwritten signature", "Sign"]
+          }
+        ],
+        "any_of": [],
+        "optional": [],
+        "required_text_fields": [
+          { "key": "shop_name", "label": "Shop Name", "label_mr": "दुकानाचे / व्यवसायाचे नाव (Shop Name)" },
+          { "key": "shop_address", "label": "Shop Address", "label_mr": "दुकानाचा पत्ता (Shop Address)" },
+          { "key": "business_details", "label": "Business Details", "label_mr": "व्यवसायाचा प्रकार / माहिती (Business Details)" }
+        ]
+      }
+    },
+    {
       "id": "income_certificate",
       "name": "Income Certificate",
       "name_mr": "उत्पन्नाचा दाखला (Income Certificate)",
       "fee": 200,
       "processing_time": "5-7 working days",
       "aliases": ["income", "utpann", "utpanna", "उत्पन्न", "उत्पन्नाचा दाखला", "तहसीलदार दाखला"],
-      "required_docs": [
-        {
-          "key": "aadhaar_card",
-          "label": "Aadhaar Card",
-          "label_mr": "आधार कार्ड",
-          "hints": ["Aadhaar card", "UIDAI", "आधार कार्ड"]
-        },
-        {
-          "key": "address_proof",
-          "label": "Ration Card or Electricity Bill",
-          "label_mr": "रेशन कार्ड किंवा लाईट बिल",
-          "hints": ["Ration card", "MSEDCL electricity bill", "Light bill", "रेशन कार्ड", "लाईट बिल"]
-        },
-        {
-          "key": "income_proof",
-          "label": "Salary Slip / Form 16 / Talathi Income Report",
-          "label_mr": "पगार स्लिप / फॉर्म १६ / तलाठी उत्पन्न अहवाल",
-          "hints": ["Salary slip", "Form 16", "ITR", "Talathi report", "Income declaration"]
-        }
-      ]
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar card", "UIDAI", "आधार कार्ड"]
+          },
+          {
+            "key": "income_proof",
+            "label": "Salary Slip / Form 16 / Talathi Income Report",
+            "label_mr": "पगार स्लिप / फॉर्म १६ / तलाठी उत्पन्न अहवाल",
+            "hints": ["Salary slip", "Form 16", "ITR", "Talathi report", "Income declaration"]
+          }
+        ],
+        "any_of": [
+          [
+            {
+              "key": "ration_card",
+              "label": "Ration Card",
+              "label_mr": "रेशन कार्ड",
+              "hints": ["Ration card", "रेशन कार्ड"]
+            },
+            {
+              "key": "electricity_bill",
+              "label": "Electricity Bill (Lightbill)",
+              "label_mr": "लाईट बिल",
+              "hints": ["MSEDCL electricity bill", "Light bill", "लाईट बिल"]
+            }
+          ]
+        ],
+        "optional": [],
+        "required_text_fields": []
+      }
     },
     {
       "id": "domicile_certificate",
@@ -41,26 +426,48 @@
       "fee": 300,
       "processing_time": "7-10 working days",
       "aliases": ["domicile", "nationality", "rahivasi", "adhivas", "रहिवासी", "अधिवास", "नागरिकत्व"],
-      "required_docs": [
-        {
-          "key": "aadhaar_card",
-          "label": "Aadhaar Card",
-          "label_mr": "आधार कार्ड",
-          "hints": ["Aadhaar card", "UIDAI"]
-        },
-        {
-          "key": "birth_or_lc",
-          "label": "Birth Certificate or School Leaving Certificate (LC)",
-          "label_mr": "जन्म दाखला किंवा शाळा सोडल्याचा दाखला (LC)",
-          "hints": ["Birth certificate", "School leaving certificate", "Bonafide", "TC", "LC"]
-        },
-        {
-          "key": "address_proof",
-          "label": "Ration Card or Electricity Bill",
-          "label_mr": "रेशन कार्ड किंवा लाईट बिल",
-          "hints": ["Ration card", "Electricity bill", "Light bill"]
-        }
-      ]
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar card", "UIDAI"]
+          }
+        ],
+        "any_of": [
+          [
+            {
+              "key": "birth_certificate",
+              "label": "Birth Certificate",
+              "label_mr": "जन्म दाखला",
+              "hints": ["Birth certificate"]
+            },
+            {
+              "key": "school_leaving",
+              "label": "School Leaving Certificate (LC)",
+              "label_mr": "शाळा सोडल्याचा दाखला (LC)",
+              "hints": ["School leaving certificate", "LC", "TC", "Bonafide"]
+            }
+          ],
+          [
+            {
+              "key": "ration_card",
+              "label": "Ration Card",
+              "label_mr": "रेशन कार्ड",
+              "hints": ["Ration card"]
+            },
+            {
+              "key": "electricity_bill",
+              "label": "Electricity Bill (Lightbill)",
+              "label_mr": "लाईट बिल",
+              "hints": ["Electricity bill", "Light bill"]
+            }
+          ]
+        ],
+        "optional": [],
+        "required_text_fields": []
+      }
     },
     {
       "id": "caste_certificate",
@@ -69,26 +476,40 @@
       "fee": 500,
       "processing_time": "10-15 working days",
       "aliases": ["caste", "jati", "jaticha dakhala", "जातीचा दाखला", "जात प्रमाणपत्र"],
-      "required_docs": [
-        {
-          "key": "aadhaar_card",
-          "label": "Aadhaar Card",
-          "label_mr": "आधार कार्ड",
-          "hints": ["Aadhaar card", "UIDAI"]
-        },
-        {
-          "key": "school_lc_caste",
-          "label": "School Leaving Certificate (Applicant & Father/Relative showing Caste)",
-          "label_mr": "शाळा सोडल्याचा दाखला (अर्जदार व वडिलांचा / नातेवाईकांचा जात नोंद असलेला)",
-          "hints": ["School leaving certificate", "LC", "TC", "Bonafide"]
-        },
-        {
-          "key": "address_proof",
-          "label": "Ration Card or Electricity Bill",
-          "label_mr": "रेशन कार्ड किंवा लाईट बिल",
-          "hints": ["Ration card", "Electricity bill", "Light bill"]
-        }
-      ]
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar card", "UIDAI"]
+          },
+          {
+            "key": "school_lc_caste",
+            "label": "School Leaving Certificate (Applicant & Father/Relative showing Caste)",
+            "label_mr": "शाळा सोडल्याचा दाखला (जात नोंद असलेला)",
+            "hints": ["School leaving certificate", "LC", "TC"]
+          }
+        ],
+        "any_of": [
+          [
+            {
+              "key": "ration_card",
+              "label": "Ration Card",
+              "label_mr": "रेशन कार्ड",
+              "hints": ["Ration card"]
+            },
+            {
+              "key": "electricity_bill",
+              "label": "Electricity Bill (Lightbill)",
+              "label_mr": "लाईट बिल",
+              "hints": ["Electricity bill", "Light bill"]
+            }
+          ]
+        ],
+        "optional": [],
+        "required_text_fields": []
+      }
     },
     {
       "id": "non_creamy_layer",
@@ -97,104 +518,31 @@
       "fee": 500,
       "processing_time": "10-15 working days",
       "aliases": ["non creamy", "ncl", "non-creamy layer", "नॉन क्रिमी लेयर", "नॉन-क्रिमी लेयर"],
-      "required_docs": [
-        {
-          "key": "aadhaar_card",
-          "label": "Aadhaar Card",
-          "label_mr": "आधार कार्ड",
-          "hints": ["Aadhaar card", "UIDAI"]
-        },
-        {
-          "key": "caste_proof",
-          "label": "Caste Certificate or School Leaving Certificate (with Caste)",
-          "label_mr": "जातीचा दाखला किंवा जात नोंद असलेला शाळा सोडल्याचा दाखला",
-          "hints": ["Caste certificate", "School leaving certificate", "LC"]
-        },
-        {
-          "key": "income_proof_3yr",
-          "label": "3 Years Income Proof / Income Certificate or Form 16",
-          "label_mr": "मागील ३ वर्षांचे उत्पन्न प्रमाणपत्र / फॉर्म १६",
-          "hints": ["Income certificate", "Form 16", "ITR", "Salary slip"]
-        }
-      ]
-    },
-    {
-      "id": "gazette_name_change",
-      "name": "Gazette / Name Change",
-      "name_mr": "राजपत्र / नाव बदल (Gazette / Name Change)",
-      "fee": 800,
-      "processing_time": "10-15 working days",
-      "aliases": ["gazette", "name change", "rajpatra", "राजपत्र", "नाव बदल", "गॅझेट"],
-      "required_docs": [
-        {
-          "key": "aadhaar_card",
-          "label": "Aadhaar Card",
-          "label_mr": "आधार कार्ड",
-          "hints": ["Aadhaar card", "UIDAI"]
-        },
-        {
-          "key": "old_name_proof",
-          "label": "PAN Card / Birth Certificate / School LC (Old Name Proof)",
-          "label_mr": "पॅन कार्ड / जन्म दाखला / शाळा सोडल्याचा दाखला (जुन्या नावाचा पुरावा)",
-          "hints": ["PAN card", "Birth certificate", "School leaving certificate"]
-        },
-        {
-          "key": "passport_photo",
-          "label": "Passport Size Photograph",
-          "label_mr": "पासपोर्ट साईझ फोटो",
-          "hints": ["Passport photo", "Portrait photograph"]
-        }
-      ]
-    },
-    {
-      "id": "new_pan_card",
-      "name": "New PAN Card / PAN Correction",
-      "name_mr": "नवीन पॅन कार्ड / दुरुस्ती (New PAN Card / PAN Correction)",
-      "fee": 250,
-      "processing_time": "7-12 working days (e-PAN in 3-4 days)",
-      "aliases": ["pan", "pan card", "new pan", "pan correction", "पॅन", "पॅन कार्ड", "नवीन पॅन"],
-      "required_docs": [
-        {
-          "key": "aadhaar_card",
-          "label": "Aadhaar Card",
-          "label_mr": "आधार कार्ड",
-          "hints": ["Aadhaar card", "UIDAI"]
-        },
-        {
-          "key": "passport_photo",
-          "label": "Passport Size Photograph",
-          "label_mr": "पासपोर्ट साईझ फोटो",
-          "hints": ["Passport photo", "Portrait photograph", "Face photo"]
-        }
-      ]
-    },
-    {
-      "id": "driving_licence",
-      "name": "Driving Licence / Learning Licence",
-      "name_mr": "ड्रायव्हिंग / लर्निंग लायसन्स (Driving Licence / Learning Licence)",
-      "fee": 1500,
-      "processing_time": "15-30 working days (RTO slot dependent)",
-      "aliases": ["dl", "driving", "licence", "license", "learning licence", "rto", "लायसन्स", "ड्रायव्हिंग"],
-      "required_docs": [
-        {
-          "key": "aadhaar_card",
-          "label": "Aadhaar Card",
-          "label_mr": "आधार कार्ड",
-          "hints": ["Aadhaar card", "UIDAI"]
-        },
-        {
-          "key": "age_id_proof",
-          "label": "PAN Card or School Leaving / Birth Certificate",
-          "label_mr": "पॅन कार्ड किंवा शाळा सोडल्याचा / जन्म दाखला",
-          "hints": ["PAN card", "Birth certificate", "School leaving certificate", "10th marksheet"]
-        },
-        {
-          "key": "passport_photo",
-          "label": "Passport Size Photograph",
-          "label_mr": "पासपोर्ट साईझ फोटो",
-          "hints": ["Passport photo", "Portrait photograph"]
-        }
-      ]
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Aadhaar Card",
+            "label_mr": "आधार कार्ड",
+            "hints": ["Aadhaar card", "UIDAI"]
+          },
+          {
+            "key": "caste_proof",
+            "label": "Caste Certificate or School Leaving Certificate (with Caste)",
+            "label_mr": "जातीचा दाखला किंवा जात नोंद असलेला LC",
+            "hints": ["Caste certificate", "School leaving certificate", "LC"]
+          },
+          {
+            "key": "income_proof_3yr",
+            "label": "3 Years Income Proof / Income Certificate or Form 16",
+            "label_mr": "मागील ३ वर्षांचे उत्पन्न प्रमाणपत्र / फॉर्म १६",
+            "hints": ["Income certificate", "Form 16", "ITR", "Salary slip"]
+          }
+        ],
+        "any_of": [],
+        "optional": [],
+        "required_text_fields": []
+      }
     },
     {
       "id": "rent_agreement",
@@ -203,26 +551,31 @@
       "fee": 1200,
       "processing_time": "1-2 working days",
       "aliases": ["rent", "agreement", "bhade karar", "leave and license", "भाडे करार", "रेंट अ‍ॅग्रीमेंट"],
-      "required_docs": [
-        {
-          "key": "owner_aadhaar",
-          "label": "Property Owner Aadhaar Card",
-          "label_mr": "घरमालकाचे आधार कार्ड",
-          "hints": ["Owner Aadhaar card", "Landlord Aadhaar", "Aadhaar card"]
-        },
-        {
-          "key": "tenant_aadhaar",
-          "label": "Tenant Aadhaar Card",
-          "label_mr": "भाडेकरूचे आधार कार्ड",
-          "hints": ["Tenant Aadhaar card", "Aadhaar card"]
-        },
-        {
-          "key": "property_proof",
-          "label": "Property Electricity Bill or Index II",
-          "label_mr": "घराचे लाईट बिल किंवा इंडेक्स २ (Index II)",
-          "hints": ["Electricity bill", "Light bill", "Index II", "Property tax receipt"]
-        }
-      ]
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "owner_aadhaar",
+            "label": "Property Owner Aadhaar Card",
+            "label_mr": "घरमालकाचे आधार कार्ड",
+            "hints": ["Owner Aadhaar card", "Landlord Aadhaar", "Aadhaar card"]
+          },
+          {
+            "key": "tenant_aadhaar",
+            "label": "Tenant Aadhaar Card",
+            "label_mr": "भाडेकरूचे आधार कार्ड",
+            "hints": ["Tenant Aadhaar card", "Aadhaar card"]
+          },
+          {
+            "key": "property_proof",
+            "label": "Property Electricity Bill or Index II",
+            "label_mr": "घराचे लाईट बिल किंवा इंडेक्स २ (Index II)",
+            "hints": ["Electricity bill", "Light bill", "Index II", "Property tax receipt"]
+          }
+        ],
+        "any_of": [],
+        "optional": [],
+        "required_text_fields": []
+      }
     },
     {
       "id": "birth_death_certificate",
@@ -231,42 +584,25 @@
       "fee": 300,
       "processing_time": "7-10 working days",
       "aliases": ["birth", "death", "janma", "mrutyu", "जन्म दाखला", "मृत्यू दाखला"],
-      "required_docs": [
-        {
-          "key": "aadhaar_card",
-          "label": "Applicant / Parent Aadhaar Card",
-          "label_mr": "अर्जदार / पालकांचे आधार कार्ड",
-          "hints": ["Aadhaar card", "UIDAI"]
-        },
-        {
-          "key": "hospital_or_gram_record",
-          "label": "Hospital Discharge Summary / Crematorium Slip",
-          "label_mr": "हॉस्पिटल डिस्चार्ज रिपोर्ट / स्मशानभूमी पावती",
-          "hints": ["Hospital record", "Discharge summary", "Medical certificate", "Crematorium slip"]
-        }
-      ]
-    },
-    {
-      "id": "aadhaar_update",
-      "name": "Aadhaar Update",
-      "name_mr": "आधार कार्ड अपडेट (Aadhaar Update)",
-      "fee": 100,
-      "processing_time": "3-7 working days",
-      "aliases": ["aadhaar", "aadhar", "aadhaar update", "address change", "आधार", "आधार अपडेट"],
-      "required_docs": [
-        {
-          "key": "aadhaar_card",
-          "label": "Existing Aadhaar Card",
-          "label_mr": "सध्याचे आधार कार्ड",
-          "hints": ["Aadhaar card", "UIDAI"]
-        },
-        {
-          "key": "supporting_proof",
-          "label": "Supporting Address/ID Proof (Light Bill / Bank Passbook / Voter ID / Rent Agreement)",
-          "label_mr": "पत्त्याचा किंवा ओळखीचा पुरावा (लाईट बिल / बँक पासबुक / मतदान कार्ड / भाडे करार)",
-          "hints": ["Electricity bill", "Bank passbook", "Voter ID", "PAN card", "Rent agreement", "Passport", "Gazette"]
-        }
-      ]
+      "doc_rules": {
+        "mandatory": [
+          {
+            "key": "aadhaar_card",
+            "label": "Applicant / Parent Aadhaar Card",
+            "label_mr": "अर्जदार / पालकांचे आधार कार्ड",
+            "hints": ["Aadhaar card", "UIDAI"]
+          },
+          {
+            "key": "hospital_or_gram_record",
+            "label": "Hospital Discharge Summary / Crematorium Slip",
+            "label_mr": "हॉस्पिटल डिस्चार्ज रिपोर्ट / स्मशानभूमी पावती",
+            "hints": ["Hospital record", "Discharge summary", "Medical certificate", "Crematorium slip"]
+          }
+        ],
+        "any_of": [],
+        "optional": [],
+        "required_text_fields": []
+      }
     }
   ]
 }

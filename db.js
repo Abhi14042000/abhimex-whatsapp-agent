@@ -36,33 +36,15 @@ function slugifyKey(str, fallback = 'item') {
   return cleaned || fallback;
 }
 
-/**
- * Normalizes required documents from JSON objects, string arrays, or newline/comma text
- * into consistent `{ key, label, label_mr, hints }` items.
- */
-export function normalizeRequiredDocs(input) {
-  let rawItems = input;
-  if (typeof input === 'string') {
-    const trimmed = input.trim();
-    if (!trimmed) return [];
-    if (trimmed.startsWith('[')) {
-      rawItems = safeJsonParse(trimmed, []);
-    } else {
-      rawItems = trimmed
-        .split(/\r?\n|,/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-    }
-  }
+function normalizeDocItemList(rawItems, prefix = 'doc') {
   if (!Array.isArray(rawItems)) return [];
-
   const usedKeys = new Set();
   return rawItems
     .map((item, idx) => {
       if (typeof item === 'string') {
         const label = item.trim();
         if (!label) return null;
-        let key = slugifyKey(label, `doc_${idx + 1}`);
+        let key = slugifyKey(label, `${prefix}_${idx + 1}`);
         while (usedKeys.has(key)) key = `${key}_${idx + 1}`;
         usedKeys.add(key);
         return { key, label, label_mr: label, hints: [label] };
@@ -70,7 +52,7 @@ export function normalizeRequiredDocs(input) {
       if (item && typeof item === 'object') {
         const label = String(item.label || item.name || item.key || '').trim();
         if (!label) return null;
-        let key = slugifyKey(item.key || label, `doc_${idx + 1}`);
+        let key = slugifyKey(item.key || label, `${prefix}_${idx + 1}`);
         while (usedKeys.has(key)) key = `${key}_${idx + 1}`;
         usedKeys.add(key);
         return {
@@ -86,8 +68,83 @@ export function normalizeRequiredDocs(input) {
 }
 
 /**
- * Seeds any missing services from `services.json` into `services` table
- * without overwriting services already customized by the owner.
+ * Normalizes structured `doc_rules` (`{ mandatory, any_of, optional, required_text_fields }`)
+ * or legacy flat arrays/newline strings into a uniform `doc_rules` object.
+ */
+export function normalizeDocRules(input) {
+  const empty = { mandatory: [], any_of: [], optional: [], required_text_fields: [] };
+  if (!input) return empty;
+
+  let parsed = input;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return empty;
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      parsed = safeJsonParse(trimmed, []);
+    } else {
+      parsed = trimmed
+        .split(/\r?\n|,/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+
+  if (Array.isArray(parsed)) {
+    return {
+      mandatory: normalizeDocItemList(parsed, 'doc'),
+      any_of: [],
+      optional: [],
+      required_text_fields: []
+    };
+  }
+
+  if (parsed && typeof parsed === 'object') {
+    const mandatory = normalizeDocItemList(parsed.mandatory || [], 'doc');
+    const rawAnyOf = Array.isArray(parsed.any_of) ? parsed.any_of : [];
+    const any_of = rawAnyOf
+      .map((grp, gIdx) => normalizeDocItemList(Array.isArray(grp) ? grp : [], `or${gIdx + 1}`))
+      .filter((grp) => grp.length > 0);
+    const optional = normalizeDocItemList(parsed.optional || [], 'opt');
+    const required_text_fields = normalizeDocItemList(parsed.required_text_fields || [], 'txt');
+    return { mandatory, any_of, optional, required_text_fields };
+  }
+
+  return empty;
+}
+
+export function flattenDocRulesForDisplay(docRules) {
+  const rules = normalizeDocRules(docRules);
+  const out = [];
+  for (const d of rules.mandatory) {
+    out.push({ ...d, group_type: 'mandatory' });
+  }
+  for (let i = 0; i < rules.any_of.length; i++) {
+    const grp = rules.any_of[i];
+    const joinedLabel = grp.map((g) => g.label).join(' / ') + ' (Any 1)';
+    out.push({
+      key: `any_of_group_${i + 1}`,
+      label: joinedLabel,
+      label_mr: grp.map((g) => g.label_mr || g.label).join(' किंवा ') + ' (कोणतेही एक)',
+      alternatives: grp,
+      group_type: 'any_of'
+    });
+  }
+  for (const d of rules.optional) {
+    out.push({ ...d, group_type: 'optional' });
+  }
+  return out;
+}
+
+/**
+ * Backward-compatible alias used by older callers/tests.
+ */
+export function normalizeRequiredDocs(input) {
+  return normalizeDocRules(input);
+}
+
+/**
+ * Seeds missing services from `services.json` and upgrades legacy flat-array rows
+ * to structured `doc_rules` without overwriting user-customized `doc_rules`.
  */
 function seedServicesIfEmpty(db) {
   if (!fs.existsSync(SERVICES_SEED_PATH)) return;
@@ -103,19 +160,50 @@ function seedServicesIfEmpty(db) {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
   `);
 
+  const selectExistingStmt = db.prepare('SELECT id, required_docs_json FROM services WHERE service_key = ?');
+  const upgradeStmt = db.prepare(`
+    UPDATE services
+    SET name = ?, name_mr = ?, fee = ?, duration = ?, required_docs_json = ?, updated_at = ?
+    WHERE id = ?
+  `);
+
   for (const s of list) {
-    const docs = normalizeRequiredDocs(s.required_docs || []);
-    insertStmt.run(
-      slugifyKey(s.id || s.name),
-      s.name,
-      s.name_mr || s.name,
-      Number(s.fee || 0),
-      s.processing_time || s.duration || '7-10 working days',
-      JSON.stringify(docs),
-      s.notes || '',
-      ts,
-      ts
-    );
+    const key = slugifyKey(s.id || s.name);
+    const rules = normalizeDocRules(s.doc_rules || s.required_docs || {});
+    const rulesJson = JSON.stringify(rules);
+    const existing = selectExistingStmt.get(key);
+
+    if (!existing) {
+      insertStmt.run(
+        key,
+        s.name,
+        s.name_mr || s.name,
+        Number(s.fee || 0),
+        s.processing_time || s.duration || '7-10 working days',
+        rulesJson,
+        s.notes || '',
+        ts,
+        ts
+      );
+    } else if (String(existing.required_docs_json || '').trim().startsWith('[')) {
+      // Automatically migrate legacy flat-array service rows to structured doc_rules
+      upgradeStmt.run(
+        s.name,
+        s.name_mr || s.name,
+        Number(s.fee || 0),
+        s.processing_time || s.duration || '7-10 working days',
+        rulesJson,
+        ts,
+        existing.id
+      );
+    }
+  }
+
+  // Deactivate legacy aadhaar_update if aadhaar_address_change is active so there is no duplicate Aadhaar service
+  const hasNewAadhaar = selectExistingStmt.get('aadhaar_address_change');
+  const legacyAadhaar = selectExistingStmt.get('aadhaar_update');
+  if (hasNewAadhaar && legacyAadhaar && String(legacyAadhaar.required_docs_json || '').trim().startsWith('[')) {
+    db.prepare('UPDATE services SET is_active = 0, updated_at = ? WHERE id = ?').run(ts, legacyAadhaar.id);
   }
 }
 
@@ -267,6 +355,7 @@ function getDb() {
 
 function hydrateService(row) {
   if (!row) return null;
+  const docRules = normalizeDocRules(safeJsonParse(row.required_docs_json, {}));
   return {
     id: Number(row.id),
     service_key: row.service_key,
@@ -274,7 +363,8 @@ function hydrateService(row) {
     name_mr: row.name_mr || row.name,
     fee: Number(row.fee || 0),
     duration: row.duration || '7-10 working days',
-    required_docs: safeJsonParse(row.required_docs_json, []),
+    doc_rules: docRules,
+    required_docs: flattenDocRulesForDisplay(docRules),
     notes: row.notes || '',
     is_active: Boolean(row.is_active),
     created_at: row.created_at,
@@ -357,9 +447,29 @@ export function updateService(idOrKey, patch = {}) {
   const duration = patch.duration !== undefined ? String(patch.duration).trim() : current.duration;
   const notes = patch.notes !== undefined ? String(patch.notes).trim() : current.notes;
   const is_active = patch.is_active !== undefined ? (patch.is_active ? 1 : 0) : (current.is_active ? 1 : 0);
-  const required_docs = patch.required_docs !== undefined
-    ? normalizeRequiredDocs(patch.required_docs)
-    : current.required_docs;
+  let nextDocRules = current.doc_rules;
+  if (patch.doc_rules !== undefined) {
+    nextDocRules = normalizeDocRules(patch.doc_rules);
+  } else if (patch.required_docs !== undefined) {
+    if (
+      patch.required_docs &&
+      !Array.isArray(patch.required_docs) &&
+      typeof patch.required_docs === 'object'
+    ) {
+      nextDocRules = normalizeDocRules(patch.required_docs);
+    } else if (Array.isArray(patch.required_docs)) {
+      const incomingLabels = patch.required_docs
+        .map((d) => (typeof d === 'string' ? d.trim() : String(d?.label || d?.key || '').trim()))
+        .filter(Boolean);
+      const currentFlatLabels = (current.required_docs || []).map((d) => String(d.label || '').trim());
+      const labelsUnchanged =
+        incomingLabels.length === currentFlatLabels.length &&
+        incomingLabels.every((lbl, idx) => lbl.toLowerCase() === currentFlatLabels[idx].toLowerCase());
+      if (!labelsUnchanged) {
+        nextDocRules = normalizeDocRules(patch.required_docs);
+      }
+    }
+  }
 
   db.prepare(`
     UPDATE services
@@ -377,7 +487,7 @@ export function updateService(idOrKey, patch = {}) {
     name_mr || name,
     fee,
     duration || '7-10 working days',
-    JSON.stringify(required_docs),
+    JSON.stringify(nextDocRules),
     notes,
     is_active,
     nowIso(),
@@ -401,6 +511,8 @@ function hydrateSession(row) {
   const baseFee = Number(row.base_fee ?? row.service_fee ?? 0);
   const extraFee = Number(row.extra_fee ?? 0);
   const serviceFee = Number(row.service_fee ?? (baseFee + extraFee));
+  const rawReq = safeJsonParse(row.required_docs_json, {});
+  const docRules = normalizeDocRules(rawReq);
   return {
     phone: row.phone,
     customer_name: row.customer_name || null,
@@ -412,7 +524,8 @@ function hydrateSession(row) {
     extra_fee: extraFee,
     extra_reason: row.extra_reason || null,
     service_fee: serviceFee,
-    required_docs: safeJsonParse(row.required_docs_json, []),
+    doc_rules: docRules,
+    required_docs: flattenDocRulesForDisplay(docRules),
     collected_docs: safeJsonParse(row.collected_docs_json, []),
     extracted_data: safeJsonParse(row.extracted_data_json, {}),
     awaiting_staff_lookup: Boolean(row.awaiting_staff_lookup),
@@ -503,9 +616,12 @@ export function updateSession(phone, patch = {}) {
     }
   }
 
-  if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'required_docs')) {
+  if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'doc_rules')) {
     fields.push('required_docs_json = ?');
-    values.push(JSON.stringify(normalizedPatch.required_docs || []));
+    values.push(JSON.stringify(normalizeDocRules(normalizedPatch.doc_rules)));
+  } else if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'required_docs')) {
+    fields.push('required_docs_json = ?');
+    values.push(JSON.stringify(normalizeDocRules(normalizedPatch.required_docs)));
   }
   if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'collected_docs')) {
     fields.push('collected_docs_json = ?');
