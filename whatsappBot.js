@@ -17,11 +17,14 @@ import makeWASocket, {
 import {
   addCollectedDocument,
   createCrmOrder,
+  generateDailyOrdersExcel,
+  getBotMeta,
   getOrCreateSession,
   getOrdersByPhoneOrQuery,
   isUtrUsed,
   logMessage,
   resetSession,
+  setBotMeta,
   updateSession
 } from './db.js';
 import {
@@ -29,7 +32,9 @@ import {
   getServiceById,
   getServicesList,
   getTodayIstDate,
+  isQuotaExceededError,
   processTextEnquiry,
+  setQuotaAlertHandler,
   verifyMerchantReceiver,
   verifyPaymentScreenshot,
   verifyUploadedDocument
@@ -210,26 +215,88 @@ function numberToKeycap(num) {
   return map[num] || `${num}.`;
 }
 
-export function formatServiceMenuMessage(services, lang = 'mr', customIntro = '') {
+export const TOP_9_SERVICE_KEYS = [
+  'income_certificate',
+  'domicile_certificate',
+  'caste_certificate',
+  'non_creamy_layer',
+  'gazette_name_change',
+  'new_pan_card',
+  'driving_licence',
+  'rent_agreement',
+  'birth_death_certificate'
+];
+
+export function formatWelcomeMenuMessage(lang = 'mr') {
+  if (lang === 'en') {
+    return (
+      `Namaskar! Welcome to *Abhimex Multiservices*. 🙏\n` +
+      `Please choose one option below (reply with 1, 2, or 3):\n\n` +
+      `1️⃣ *New Service Enquiry / Apply*\n` +
+      `2️⃣ *Track Application Status*\n` +
+      `3️⃣ *Other Work / Office Contact*`
+    );
+  }
+  return (
+    `नमस्कार! *Abhimex Multiservices* मध्ये आपले स्वागत आहे. 🙏\n` +
+    `कृपया खालीलपैकी एक पर्याय निवडा (1, 2 किंवा 3 पाठवा):\n\n` +
+    `1️⃣ *नवीन सेवा माहिती / अर्ज (New Service Enquiry)*\n` +
+    `2️⃣ *अर्जाचे स्टेटस पहा (Track Status)*\n` +
+    `3️⃣ *इतर कामे / ऑफिस संपर्क (Other Work)*`
+  );
+}
+
+export function formatOtherWorkEscalationMessage(lang = 'mr') {
+  if (lang === 'en') {
+    return (
+      `For any special work or personal guidance, please contact our office directly:\n` +
+      `📞 *8605192561 / 9075192561*\n` +
+      `📍 *Abhimex Multiservices, Benkar Wasti, Dhayari, Pune*\n` +
+      `⏰ Timing: 10:00 AM to 8:00 PM`
+    );
+  }
+  return (
+    `इतर कोणत्याही विशेष कामासाठी किंवा मार्गदर्शनासाठी कृपया आमच्या ऑफिसशी थेट संपर्क साधा:\n` +
+    `📞 *8605192561 / 9075192561*\n` +
+    `📍 *Abhimex Multiservices, Benkar Wasti, Dhayari, Pune*\n` +
+    `⏰ वेळ: सकाळी १०:०० ते संध्याकाळी ८:००`
+  );
+}
+
+export function formatUnlistedServiceMessage(lang = 'mr') {
+  if (lang === 'en') {
+    return (
+      `This service is currently not in our automated list. Please call our office number for exact fees and required documents:\n` +
+      `📞 *8605192561 / 9075192561*`
+    );
+  }
+  return (
+    `ही सेवा सध्या आमच्या ऑटोमॅटिक यादीत उपलब्ध नाही. या कामाच्या अचूक फी आणि कागदपत्रांच्या माहितीसाठी कृपया आमच्या ऑफिस नंबरवर कॉल करा:\n` +
+    `📞 *8605192561 / 9075192561*`
+  );
+}
+
+export function formatServiceMenuMessage(services = [], lang = 'mr', customIntro = '') {
   const isEn = lang === 'en';
-  const header = isEn
-    ? `🙏 *Abhimex Multiservices, Dhayari, Pune*\n${customIntro || 'Welcome! Which service do you need? Reply with the number or service name below:'}`
-    : `🙏 *Abhimex Multiservices, Dhayari, Pune*\n${customIntro || 'Namaskar! Aaplyala konti service havi ahe? Khaliil number kiva naav reply kara:'}`;
+  const header =
+    customIntro ||
+    (isEn
+      ? `Please reply with the number or name of the service you need:`
+      : `कृपया खालीलपैकी कोणती सेवा हवी आहे ते नंबर किंवा नाव पाठवा:`);
 
-  const items = services
-    .map((s, idx) => {
-      const numBadge = numberToKeycap(idx + 1);
-      const title = formatServiceTitle(s);
-      const duration = s.duration || s.processing_time || '7-10 working days';
-      return `${numBadge} ${title}\n   💰 Fee: ₹${s.fee} | ⏳ ${duration}`;
-    })
-    .join('\n\n');
-
-  const footer = isEn
-    ? `👉 Reply with the number (e.g. *1*) or service name to get started.`
-    : `👉 सुरू करण्यासाठी क्रमांक (उदा. *1*) किंवा सेवेचे नाव पाठवा.`;
-
-  return `${header}\n\n${items}\n\n${footer}`;
+  return (
+    `${header}\n\n` +
+    `1. Income Certificate (उत्पन्नाचा दाखला)\n` +
+    `2. Domicile / Nationality Certificate (रहिवासी दाखला)\n` +
+    `3. Caste Certificate (जातीचा दाखला)\n` +
+    `4. Non-Creamy Layer Certificate (नॉन-क्रिमी लेयर)\n` +
+    `5. Gazette / Name Change (राजपत्र / नाव बदल)\n` +
+    `6. New PAN Card / PAN Correction (पॅन कार्ड)\n` +
+    `7. Driving Licence / Learning Licence (ड्रायव्हिंग लायसन्स)\n` +
+    `8. Registered Rent Agreement (रेंट अग्रीमेंट)\n` +
+    `9. Birth / Death Certificate (जन्म / मृत्यू दाखला)\n` +
+    `10. इतर सेवा (Other Service — कृपया सेवेचे नाव टाईप करा)`
+  );
 }
 
 function formatChecklistMessage(service, session, remainingDocs, lang = 'mr', isInitial = false) {
@@ -451,16 +518,34 @@ async function notifyOwner(sock, order) {
 }
 
 function buildApiErrorReply(err, lang = 'mr') {
+  if (isQuotaExceededError(err)) {
+    return lang === 'en'
+      ? `⚠️ Our automated AI assistant has reached its temporary limit. Please call our office directly for immediate assistance:\n📞 *8605192561 / 9075192561*\n📍 *Abhimex Multiservices, Benkar Wasti, Dhayari, Pune*`
+      : `⚠️ सध्या आमची ऑटोमॅटिक सेवा तात्पुरती मर्यादेवर आली आहे. कृपया त्वरित मदतीसाठी थेट आमच्या ऑफिस नंबरवर कॉल करा:\n📞 *8605192561 / 9075192561*\n📍 *Abhimex Multiservices, Benkar Wasti, Dhayari, Pune*`;
+  }
   const isMissingKey = err?.code === 'MISSING_API_KEY';
   if (lang === 'en') {
     return isMissingKey
-      ? '⚠️ AI system is currently being configured by the admin. Please try again shortly or call Abhimex Multiservices, Dhayari, Pune.'
-      : '⚠️ Our AI verification server is temporarily busy. Please try sending your message again in 1 minute.';
+      ? '⚠️ AI system is currently being configured by the admin. Please try again shortly or call Abhimex Multiservices: 8605192561 / 9075192561.'
+      : '⚠️ Our AI verification server is temporarily busy. Please try sending your message again in 1 minute, or call 8605192561 / 9075192561.';
   }
   return isMissingKey
-    ? '⚠️ प्रणाली सध्या सुरू केली जात आहे. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा किंवा अभिमेक्स मल्टीसर्व्हिसेस, धायरी येथे संपर्क साधा.'
-    : '⚠️ सर्व्हर सध्या व्यस्त आहे. कृपया १ मिनिटाने पुन्हा मेसेज किंवा फोटो पाठवा.';
+    ? '⚠️ प्रणाली सध्या सुरू केली जात आहे. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा किंवा संपर्क साधा: 8605192561 / 9075192561.'
+    : '⚠️ सर्व्हर सध्या व्यस्त आहे. कृपया १ मिनिटाने पुन्हा मेसेज किंवा फोटो पाठवा, किंवा कॉल करा: 8605192561 / 9075192561.';
 }
+
+async function notifyOwnerQuotaExceeded() {
+  if (!activeSock || botState.status !== 'connected') return;
+  const ownerPhone = sanitizePhone(process.env.OWNER_PHONE || '918605192561');
+  if (!ownerPhone) return;
+  const ownerJid = `${ownerPhone}@s.whatsapp.net`;
+  const alertMsg =
+    `⚠️ *Abhimex Bot Alert: Gemini API Daily Limit Reached (429)!*\n` +
+    `कृपया Google AI Studio मध्ये API Quota किंवा Billing तपासा. तोपर्यंत ग्राहकांना ऑफिस नंबरवर कॉल करण्याचा मेसेज जात आहे.`;
+  await safeSendText(activeSock, ownerJid, alertMsg, ownerPhone);
+}
+
+setQuotaAlertHandler(notifyOwnerQuotaExceeded);
 
 export function isStaffPhone(phone) {
   const sender10 = sanitizePhone(phone).slice(-10);
@@ -793,53 +878,16 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
   const unsupportedCount = items.filter((i) => i.isUnsupportedMedia).length;
   const combinedText = textParts.join('\n').trim();
 
-  // Step 1: Process text first (if any) to update language, service selection, or rent add-on
+  // Step 1: Process text first (if any) to update language, menu step, service selection, or rent add-on
   let textAiResult = null;
   if (combinedText) {
     logMessage(phone, 'in', 'text', combinedText);
     session = updateSession(phone, { last_message: combinedText });
-
-    // Fast deterministic handling for numeric menu selection (e.g. "1", "2") when IDLE
-    if ((session.state === 'IDLE' || !session.service_id) && /^\d{1,2}$/.test(combinedText)) {
-      const activeServices = getServicesList({ includeInactive: false });
-      const idx = Number(combinedText) - 1;
-      if (idx >= 0 && idx < activeServices.length) {
-        const picked = activeServices[idx];
-        session = updateSession(phone, {
-          state: 'SERVICE_SELECTED',
-          service_id: picked.service_key,
-          service_name: picked.name,
-          base_fee: picked.fee,
-          extra_fee: 0,
-          extra_reason: null,
-          service_fee: picked.fee,
-          required_docs: picked.required_docs,
-          collected_docs: [],
-          extracted_data: {}
-        });
-        if (mediaItems.length === 0) {
-          await safeSendText(
-            sock,
-            jid,
-            formatChecklistMessage(picked, session, session.required_docs, session.preferred_lang || 'mr', true),
-            phone
-          );
-          return;
-        }
-      }
-    }
-
-    // Fast deterministic QR resend when already AWAITING_PAYMENT and customer asks for QR/UPI/payment link
-    if (session.state === 'AWAITING_PAYMENT' && mediaItems.length === 0 && isAskingForPaymentQr(combinedText, null)) {
-      await sendPaymentQrPrompt(sock, jid, session);
-      return;
-    }
-
     const staffSender = isStaffPhone(phone);
 
     // Follow-up Office CRM Lookup mode: staff replied after "Status check" prompt with mobile/name/receipt/token
     if (staffSender && session.awaiting_staff_lookup && mediaItems.length === 0) {
-      session = updateSession(phone, { awaiting_staff_lookup: false });
+      session = updateSession(phone, { awaiting_staff_lookup: false, menu_step: 'NONE' });
       if (/^(cancel|exit|reset|band kara|नको)$/i.test(combinedText)) {
         await safeSendText(sock, jid, '✅ Office CRM lookup closed.', phone);
         return;
@@ -854,6 +902,12 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
       return;
     }
 
+    // Fast deterministic QR resend when already AWAITING_PAYMENT and customer asks for QR/UPI/payment link
+    if (session.state === 'AWAITING_PAYMENT' && mediaItems.length === 0 && isAskingForPaymentQr(combinedText, null)) {
+      await sendPaymentQrPrompt(sock, jid, session);
+      return;
+    }
+
     // Fast deterministic status lookup if customer sends a bare Order ID (ABX-...)
     // or if staff in IDLE sends a bare 10/12-digit phone or Receipt No (#1005 / 1005)
     if (
@@ -861,6 +915,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
       (/^ABX-\d{6,10}-\d{3,6}$/i.test(combinedText) ||
         (staffSender &&
           session.state === 'IDLE' &&
+          session.menu_step === 'NONE' &&
           (/^\d{10,12}$/.test(combinedText.replace(/\s+/g, '')) || /^#?\d{3,6}$/.test(combinedText))))
     ) {
       const cleanQuery = combinedText.replace(/\s+/g, '');
@@ -872,6 +927,83 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         phone
       );
       return;
+    }
+
+    // Fast deterministic 3-Option Main Menu & Top-9 Service Menu navigation when IDLE
+    if ((session.state === 'IDLE' || !session.service_id) && mediaItems.length === 0) {
+      const langNow = session.preferred_lang || 'mr';
+
+      // Fast greeting detection ("hi", "hello", "namaskar", "menu", "start")
+      if (/^(hi+|hello+|hey+|namaskar|नमस्कार|menu|start)$/i.test(combinedText)) {
+        session = updateSession(phone, { menu_step: 'MAIN_MENU', awaiting_staff_lookup: false });
+        await safeSendText(sock, jid, formatWelcomeMenuMessage(langNow), phone);
+        return;
+      }
+
+      // Main Menu (1, 2, 3)
+      if (session.menu_step === 'MAIN_MENU' && /^[123]$/.test(combinedText)) {
+        if (combinedText === '1') {
+          session = updateSession(phone, { menu_step: 'SERVICE_MENU' });
+          await safeSendText(sock, jid, formatServiceMenuMessage([], langNow), phone);
+          return;
+        }
+        if (combinedText === '2') {
+          session = updateSession(phone, { menu_step: 'NONE' });
+          if (staffSender) {
+            session = updateSession(phone, { awaiting_staff_lookup: true });
+            await safeSendText(sock, jid, formatOrderStatusReply([], langNow, null, true), phone);
+            return;
+          }
+          const orders = await getOrdersByPhoneOrQuery('', phone);
+          await safeSendText(sock, jid, formatOrderStatusReply(orders, langNow, null, false), phone);
+          return;
+        }
+        if (combinedText === '3') {
+          session = updateSession(phone, { menu_step: 'NONE' });
+          await safeSendText(sock, jid, formatOtherWorkEscalationMessage(langNow), phone);
+          return;
+        }
+      }
+
+      // Service Menu (1..9 or 10)
+      if (session.menu_step === 'SERVICE_MENU' && /^\d{1,2}$/.test(combinedText)) {
+        const choice = Number(combinedText);
+        if (choice >= 1 && choice <= 9) {
+          const pickedKey = TOP_9_SERVICE_KEYS[choice - 1];
+          const picked = getServiceById(pickedKey);
+          if (picked) {
+            session = updateSession(phone, {
+              state: 'SERVICE_SELECTED',
+              menu_step: 'NONE',
+              service_id: picked.service_key,
+              service_name: picked.name,
+              base_fee: picked.fee,
+              extra_fee: 0,
+              extra_reason: null,
+              service_fee: picked.fee,
+              required_docs: picked.required_docs,
+              collected_docs: [],
+              extracted_data: {}
+            });
+            await safeSendText(
+              sock,
+              jid,
+              formatChecklistMessage(picked, session, session.required_docs, langNow, true),
+              phone
+            );
+            return;
+          }
+        }
+        if (choice === 10) {
+          session = updateSession(phone, { menu_step: 'OTHER_SERVICE_PROMPT' });
+          const askOther =
+            langNow === 'en'
+              ? '✍️ Please type the name of the service you need (e.g., Aadhaar Update, Passport, Marriage Certificate):'
+              : '✍️ कृपया तुम्हाला हव्या असलेल्या सेवेचे नाव टाईप करा (उदा. आधार अपडेट, पासपोर्ट, मॅरेज सर्टिफिकेट):';
+          await safeSendText(sock, jid, askOther, phone);
+          return;
+        }
+      }
     }
 
     try {
@@ -886,11 +1018,8 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
       if (textAiResult.intent === 'RESET_SESSION') {
         session = resetSession(phone);
         if (mediaItems.length === 0) {
-          const resetMsg =
-            lang === 'en'
-              ? '🔄 Your current session has been reset. Tell me which service you need!'
-              : '🔄 तुमची सध्याची प्रक्रिया रीसेट केली आहे. तुम्हाला कोणती सेवा हवी आहे ते सांगा!';
-          await safeSendText(sock, jid, resetMsg, phone);
+          session = updateSession(phone, { menu_step: 'MAIN_MENU' });
+          await safeSendText(sock, jid, formatWelcomeMenuMessage(lang), phone);
           return;
         }
       }
@@ -900,6 +1029,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         if (service) {
           session = updateSession(phone, {
             state: 'SERVICE_SELECTED',
+            menu_step: 'NONE',
             service_id: service.service_key,
             service_name: service.name,
             base_fee: service.fee,
@@ -939,7 +1069,14 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
           return;
         }
 
+        if (textAiResult.intent === 'UNLISTED_SERVICE' || (session.menu_step === 'OTHER_SERVICE_PROMPT' && textAiResult.intent !== 'SELECT_SERVICE' && textAiResult.intent !== 'CHECK_STATUS')) {
+          session = updateSession(phone, { menu_step: 'NONE' });
+          await safeSendText(sock, jid, formatUnlistedServiceMessage(lang), phone);
+          return;
+        }
+
         if (textAiResult.intent === 'CHECK_STATUS') {
+          session = updateSession(phone, { menu_step: 'NONE' });
           const explicitQuery = textAiResult.lookup_query ? String(textAiResult.lookup_query).trim() : '';
 
           if (staffSender) {
@@ -970,8 +1107,8 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         }
 
         if (textAiResult.intent === 'GREETING_OR_INFO' && session.state === 'IDLE') {
-          const activeServices = getServicesList({ includeInactive: false });
-          await safeSendText(sock, jid, formatServiceMenuMessage(activeServices, lang), phone);
+          session = updateSession(phone, { menu_step: 'MAIN_MENU' });
+          await safeSendText(sock, jid, formatWelcomeMenuMessage(lang), phone);
           return;
         }
 
@@ -1237,15 +1374,24 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
 
   const finalRemaining = getRemainingDocs(session);
 
-  // If all required documents are now verified, send Payment QR in ONE message
+  // Two-Step Sequential Document Verification & Payment QR Dispatch
   if (finalRemaining.length === 0) {
-    const prefix =
-      acceptedSummary.length > 0
-        ? (lang === 'en'
-            ? `✅ Verified: ${acceptedSummary.join(', ')}`
-            : `✅ तपासलेली कागदपत्रे: ${acceptedSummary.join(', ')}`)
-        : '';
-    await sendPaymentQrPrompt(sock, jid, session, prefix);
+    const verifiedName =
+      session.extracted_data?.full_name || session.customer_name || pushName || 'ग्राहक';
+    const verifiedMsg =
+      lang === 'en'
+        ? `✅ *Documents Verified Successfully!*\n` +
+          `👤 *Name:* ${verifiedName}\n` +
+          `📄 *Service:* ${session.service_name}\n` +
+          `All required documents are complete.`
+        : `✅ *कागदपत्रे यशस्वीरित्या तपासली गेली आहेत (Documents Verified)!*\n` +
+          `👤 *नाव:* ${verifiedName}\n` +
+          `📄 *सेवा:* ${session.service_name}\n` +
+          `सर्व आवश्यक कागदपत्रे पूर्ण आहेत.`;
+
+    await safeSendText(sock, jid, verifiedMsg, phone);
+    await new Promise((r) => setTimeout(r, 2000));
+    await sendPaymentQrPrompt(sock, jid, session);
     return;
   }
 
@@ -1466,11 +1612,83 @@ export async function logoutAndResetWhatsApp({ skipLogoutCall = false } = {}) {
   return getWhatsAppStatus();
 }
 
+let nightlySchedulerTimer = null;
+
+/**
+ * Generates today's Excel (.xlsx) report and dispatches it to OWNER_PHONE over WhatsApp.
+ */
+export async function sendDailyReportToOwner(dateStr = getTodayIstDate(), sockOverride = null) {
+  const sock = sockOverride || activeSock;
+  if (!sock) {
+    return { sent: false, reason: 'WhatsApp socket is not active' };
+  }
+  const ownerPhone = sanitizePhone(process.env.OWNER_PHONE || '918605192561');
+  if (!ownerPhone) {
+    return { sent: false, reason: 'OWNER_PHONE not configured' };
+  }
+
+  const report = generateDailyOrdersExcel(dateStr);
+  const ownerJid = `${ownerPhone}@s.whatsapp.net`;
+  const caption =
+    `📊 *Abhimex WhatsApp Bot — आजचा दैनिक अहवाल (${report.dateStr})*\n` +
+    `• एकूण ऑर्डर्स: ${report.totalOrders}\n` +
+    `• एकूण जमा रक्कम: ₹${report.totalPaid}`;
+
+  const docBuffer = fs.readFileSync(report.filePath);
+  await sock.sendMessage(ownerJid, {
+    document: docBuffer,
+    fileName: report.fileName,
+    mimetype: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    caption
+  });
+
+  logMessage(ownerPhone, 'out', 'document', `[DAILY_REPORT] ${report.fileName}`);
+  setBotMeta('last_daily_report_date', report.dateStr);
+  return { sent: true, report };
+}
+
+function getCurrentIstHourMinute() {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(new Date());
+  const hour = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
+  const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+  return { hour, minute };
+}
+
+/**
+ * Starts the 8:30 PM (20:30 IST) daily report scheduler (idempotent across reconnects).
+ */
+export function startNightlyReportScheduler() {
+  if (nightlySchedulerTimer) return;
+  nightlySchedulerTimer = setInterval(async () => {
+    try {
+      if (!activeSock || botState.status !== 'connected') return;
+      const { hour, minute } = getCurrentIstHourMinute();
+      if (hour < 20 || (hour === 20 && minute < 30)) return;
+
+      const todayIst = getTodayIstDate();
+      if (getBotMeta('last_daily_report_date') === todayIst) return;
+
+      const res = await sendDailyReportToOwner(todayIst);
+      if (res.sent) {
+        console.log(`[Scheduler] Sent nightly Excel report (${res.report.fileName}) to OWNER_PHONE.`);
+      }
+    } catch (err) {
+      console.error('[Scheduler] Nightly Excel report error:', err.message);
+    }
+  }, 60_000);
+}
+
 /**
  * Starts the Baileys WhatsApp connection with persistent auth_info, QR/Pairing support,
  * and automatic reconnection.
  */
 export async function startWhatsAppBot() {
+  startNightlyReportScheduler();
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;

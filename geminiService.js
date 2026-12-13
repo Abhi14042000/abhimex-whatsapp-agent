@@ -47,6 +47,41 @@ function extractJsonFromText(text) {
   }
 }
 
+const QUOTA_ALERT_COOLDOWN_MS = 60 * 60 * 1000; // max 1 owner alert per 60 minutes
+let lastQuotaAlertAt = 0;
+let quotaAlertHandler = null;
+
+export function setQuotaAlertHandler(handlerFn) {
+  quotaAlertHandler = typeof handlerFn === 'function' ? handlerFn : null;
+}
+
+export function isQuotaExceededError(err) {
+  const status = err?.status || err?.code;
+  const msg = String(err?.message || '');
+  return Boolean(
+    err?.isQuotaExceeded ||
+      status === 429 ||
+      /429|RESOURCE_EXHAUSTED|quota exceeded|rateLimitExceeded/i.test(msg)
+  );
+}
+
+export async function triggerQuotaAlertIfDue(err) {
+  if (!isQuotaExceededError(err)) return false;
+  const now = Date.now();
+  if (now - lastQuotaAlertAt < QUOTA_ALERT_COOLDOWN_MS) {
+    return false;
+  }
+  lastQuotaAlertAt = now;
+  if (quotaAlertHandler) {
+    try {
+      await quotaAlertHandler(err);
+    } catch (cbErr) {
+      console.error('[Quota Alert] Failed dispatching owner alert:', cbErr.message);
+    }
+  }
+  return true;
+}
+
 /**
  * Calls `ai.models.generateContent` with structured JSON schema enforcement,
  * minimal thinking latency, and at most 1 fast 1-second retry on transient errors.
@@ -80,17 +115,31 @@ async function callGeminiStructured({ systemInstruction, contents, responseSchem
 
       const status = err?.status || err?.code;
       const msg = String(err?.message || '');
+      const quotaHit = isQuotaExceededError(err);
+      if (quotaHit) {
+        err.isQuotaExceeded = true;
+        // Daily / hard quota 429s do not clear in 1 second; fail fast and alert owner
+        if (/daily|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+          break;
+        }
+      }
+
       const isRetryable =
         status === 429 ||
         status === 503 ||
         status === 500 ||
-        /rate|quota|temporar|timeout|ECONNRESET|ETIMEDOUT/i.test(msg);
+        /rate|temporar|timeout|ECONNRESET|ETIMEDOUT/i.test(msg);
 
       if (!isRetryable || attempt === 1) {
         break;
       }
       await sleep(1000);
     }
+  }
+
+  if (isQuotaExceededError(lastError)) {
+    lastError.isQuotaExceeded = true;
+    await triggerQuotaAlertIfDue(lastError);
   }
 
   throw lastError;
@@ -238,7 +287,8 @@ Active Services:\n${catalogLines}
 Rules:
 - Reply in Marathi (Devanagari) if user writes Marathi/Roman-Marathi or ambiguous greeting ("Hi","Hello","Namaskar"); reply in English if user writes clear English.
 - On greetings/info: set intent="GREETING_OR_INFO".
-- Whenever customer asks about or selects a service (by name or number 1-${activeServices.length}), set intent="SELECT_SERVICE", selected_service_id to its exact service_key, and clearly state Service Fee (₹), Processing Duration, and Required Documents list using clean line breaks.
+- Whenever customer asks about or selects a service that IS in Active Services, set intent="SELECT_SERVICE", selected_service_id to its exact service_key, and clearly state Service Fee (₹), Processing Duration, and Required Documents list using clean line breaks.
+- If customer requests a government/documentation service that is NOT in Active Services (e.g. Passport, Visa, ITR, Marriage Certificate, etc. unless listed above), set intent="UNLISTED_SERVICE" and selected_service_id=null. NEVER guess fees for unlisted services.
 ${statusCheckRule}
 ${rentRule}
 ${paymentAntiHallucinationRule}`;
@@ -254,7 +304,7 @@ Active Services:\n${catalogLines}
 Current Session: state=${session.state}, service=${session.service_name || 'None'} (${session.service_id || 'None'}), base_fee=₹${session.base_fee || 0}, extra_fee=₹${session.extra_fee || 0}, total_fee=₹${totalFee}, remaining_docs=${JSON.stringify(remainingDocs)}, lang=${session.preferred_lang || 'mr'}.
 Rules:
 - Match customer language ("mr" Marathi Devanagari or "en" English).
-- Intents: SELECT_SERVICE (set selected_service_id to service_key), CHECK_STATUS (checking submitted/paid application status or sending ABX-... order ID), STATUS_CHECK (asking which docs/payment are pending in current session), GREETING_OR_INFO, RESET_SESSION (cancel/restart), GENERAL_QUERY.
+- Intents: SELECT_SERVICE (set selected_service_id to service_key), UNLISTED_SERVICE (requested service not in Active Services; never guess fee), CHECK_STATUS (checking submitted/paid application status or sending ABX-... / Receipt No), STATUS_CHECK (asking which docs/payment are pending in current session), GREETING_OR_INFO, RESET_SESSION (cancel/restart), GENERAL_QUERY.
 - Always state exact Fee (₹), Duration, and Required Documents with clean WhatsApp line breaks.
 ${statusCheckRule}
 ${rentRule}
@@ -267,7 +317,15 @@ ${paymentAntiHallucinationRule}`;
       detected_language: { type: Type.STRING, enum: ['mr', 'en'] },
       intent: {
         type: Type.STRING,
-        enum: ['GREETING_OR_INFO', 'SELECT_SERVICE', 'CHECK_STATUS', 'STATUS_CHECK', 'RESET_SESSION', 'GENERAL_QUERY']
+        enum: [
+          'GREETING_OR_INFO',
+          'SELECT_SERVICE',
+          'UNLISTED_SERVICE',
+          'CHECK_STATUS',
+          'STATUS_CHECK',
+          'RESET_SESSION',
+          'GENERAL_QUERY'
+        ]
       },
       selected_service_id: {
         type: Type.STRING,

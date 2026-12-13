@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import * as XLSX from 'xlsx';
 
 const DB_PATH = path.resolve(process.env.DB_PATH || './abhimex_agent.db');
 const SERVICES_SEED_PATH = path.resolve('./services.json');
@@ -85,11 +86,11 @@ export function normalizeRequiredDocs(input) {
 }
 
 /**
- * Seeds `services` table from `services.json` if empty.
+ * Seeds any missing services from `services.json` into `services` table
+ * without overwriting services already customized by the owner.
  */
 function seedServicesIfEmpty(db) {
-  const count = Number(db.prepare('SELECT COUNT(*) AS count FROM services').get().count);
-  if (count > 0 || !fs.existsSync(SERVICES_SEED_PATH)) return;
+  if (!fs.existsSync(SERVICES_SEED_PATH)) return;
 
   const raw = fs.readFileSync(SERVICES_SEED_PATH, 'utf8');
   const parsed = safeJsonParse(raw, { services: [] });
@@ -97,7 +98,7 @@ function seedServicesIfEmpty(db) {
   const ts = nowIso();
 
   const insertStmt = db.prepare(`
-    INSERT INTO services (
+    INSERT OR IGNORE INTO services (
       service_key, name, name_mr, fee, duration, required_docs_json, notes, is_active, created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
   `);
@@ -161,6 +162,7 @@ export function initDb() {
       collected_docs_json TEXT NOT NULL DEFAULT '[]',
       extracted_data_json TEXT NOT NULL DEFAULT '{}',
       awaiting_staff_lookup INTEGER NOT NULL DEFAULT 0,
+      menu_step TEXT NOT NULL DEFAULT 'NONE',
       last_message TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -217,6 +219,12 @@ export function initDb() {
     );
 
     CREATE INDEX IF NOT EXISTS idx_message_logs_phone ON message_logs(phone);
+
+    CREATE TABLE IF NOT EXISTS bot_metadata (
+      key TEXT PRIMARY KEY,
+      value TEXT,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Safe schema migration for existing DBs created before base_fee/extra_fee
@@ -233,6 +241,9 @@ export function initDb() {
   }
   if (!sessionCols.includes('awaiting_staff_lookup')) {
     db.exec('ALTER TABLE customer_sessions ADD COLUMN awaiting_staff_lookup INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!sessionCols.includes('menu_step')) {
+    db.exec("ALTER TABLE customer_sessions ADD COLUMN menu_step TEXT NOT NULL DEFAULT 'NONE'");
   }
 
   // Safe schema migration for crm_orders (remarks & updated_at)
@@ -405,6 +416,7 @@ function hydrateSession(row) {
     collected_docs: safeJsonParse(row.collected_docs_json, []),
     extracted_data: safeJsonParse(row.extracted_data_json, {}),
     awaiting_staff_lookup: Boolean(row.awaiting_staff_lookup),
+    menu_step: row.menu_step || 'NONE',
     last_message: row.last_message || null,
     created_at: row.created_at,
     updated_at: row.updated_at
@@ -432,8 +444,8 @@ export function getOrCreateSession(phone, defaultName = null) {
       phone, customer_name, preferred_lang, state, service_id, service_name,
       service_fee, base_fee, extra_fee, extra_reason,
       required_docs_json, collected_docs_json, extracted_data_json,
-      awaiting_staff_lookup, last_message, created_at, updated_at
-    ) VALUES (?, ?, 'mr', 'IDLE', NULL, NULL, 0, 0, 0, NULL, '[]', '[]', '{}', 0, NULL, ?, ?)
+      awaiting_staff_lookup, menu_step, last_message, created_at, updated_at
+    ) VALUES (?, ?, 'mr', 'IDLE', NULL, NULL, 0, 0, 0, NULL, '[]', '[]', '{}', 0, 'NONE', NULL, ?, ?)
   `).run(phone, defaultName, ts, ts);
 
   return hydrateSession(db.prepare('SELECT * FROM customer_sessions WHERE phone = ?').get(phone));
@@ -480,6 +492,7 @@ export function updateSession(phone, patch = {}) {
     base_fee: 'base_fee',
     extra_fee: 'extra_fee',
     extra_reason: 'extra_reason',
+    menu_step: 'menu_step',
     last_message: 'last_message'
   };
 
@@ -535,6 +548,7 @@ export function resetSession(phone) {
         collected_docs_json = '[]',
         extracted_data_json = '{}',
         awaiting_staff_lookup = 0,
+        menu_step = 'NONE',
         updated_at = ?
     WHERE phone = ?
   `).run(ts, phone);
@@ -692,6 +706,7 @@ export function createCrmOrder({
           required_docs_json = '[]',
           collected_docs_json = '[]',
           extracted_data_json = '{}',
+          menu_step = 'NONE',
           updated_at = ?
       WHERE phone = ?
     `).run(ts, phone);
@@ -1331,6 +1346,191 @@ export function logMessage(phone, direction, messageType, content) {
     INSERT INTO message_logs (phone, direction, message_type, content, created_at)
     VALUES (?, ?, ?, ?, ?)
   `).run(phone, direction, messageType, content ? String(content).slice(0, 2000) : '', nowIso());
+}
+
+export function getBotMeta(key) {
+  const db = getDb();
+  const row = db.prepare('SELECT value FROM bot_metadata WHERE key = ?').get(String(key));
+  return row ? row.value : null;
+}
+
+export function setBotMeta(key, value) {
+  const db = getDb();
+  db.prepare(`
+    INSERT INTO bot_metadata (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `).run(String(key), String(value ?? ''), nowIso());
+}
+
+function toIstDateString(isoStr) {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 10);
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(d);
+}
+
+/**
+ * Generates an Excel (.xlsx) report for the specified IST date (`YYYY-MM-DD`)
+ * from `ABHIMEX_CRM_DB_PATH` (`entries`) merged with local `crm_orders`.
+ */
+export function generateDailyOrdersExcel(dateStr = getTodayIstDateLocal()) {
+  const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || '').trim())
+    ? String(dateStr).trim()
+    : getTodayIstDateLocal();
+
+  const crmPath = process.env.ABHIMEX_CRM_DB_PATH?.trim();
+  const mainRows = [];
+
+  if (crmPath && fs.existsSync(crmPath)) {
+    let crmDb = null;
+    try {
+      crmDb = new DatabaseSync(crmPath, { readOnly: true });
+      crmDb.exec('PRAGMA busy_timeout = 3000;');
+      const entryCols = crmDb.prepare('PRAGMA table_info(entries)').all().map((c) => c.name);
+      if (entryCols.length > 0) {
+        const hasIsDeleted = entryCols.includes('is_deleted');
+        const notDeletedClause = hasIsDeleted ? 'AND COALESCE(is_deleted, 0) = 0' : '';
+        const payModeSelect = entryCols.includes('pay_mode') ? 'pay_mode' : "'UPI' AS pay_mode";
+        const sql = `
+          SELECT receipt_no, date, name, mobile, service, services_json, total, paid, balance, ${payModeSelect}, notes, status
+          FROM entries
+          WHERE date = ? ${notDeletedClause}
+          ORDER BY CAST(receipt_no AS INTEGER) ASC, COALESCE(created_at, '') ASC
+        `;
+        const rows = crmDb.prepare(sql).all(targetDate);
+        for (const r of rows) {
+          const totalNum = Number(r.total ?? 0);
+          const paidNum = Number(r.paid ?? 0);
+          const balNum = r.balance !== null && r.balance !== undefined ? Number(r.balance) : Math.max(0, totalNum - paidNum);
+          mainRows.push({
+            receiptNo: r.receipt_no != null ? `#${r.receipt_no}` : '',
+            date: r.date || targetDate,
+            customerName: r.name || 'Customer',
+            mobile: r.mobile || '',
+            service: parseServicesDisplay(r.service, r.services_json),
+            totalFee: totalNum,
+            paidAmount: paidNum,
+            balance: balNum,
+            payMode: r.pay_mode || 'UPI',
+            notes: r.notes || '',
+            status: r.status || 'Pending'
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('[Excel Export] Main CRM read warning, using local fallback:', err.message);
+    } finally {
+      try {
+        crmDb?.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  // Merge local crm_orders for targetDate (deduplicated against main CRM notes)
+  const db = getDb();
+  const localAll = db.prepare('SELECT * FROM crm_orders ORDER BY id ASC').all();
+  const mainNotesConcat = mainRows.map((m) => m.notes).join('\n');
+
+  const localRows = [];
+  for (const r of localAll) {
+    const orderIstDate = toIstDateString(r.created_at);
+    if (orderIstDate !== targetDate) continue;
+    if (mainNotesConcat.includes(r.order_id) || (r.utr_number && mainNotesConcat.includes(r.utr_number))) {
+      continue;
+    }
+    const amt = Number(r.amount || 0);
+    localRows.push({
+      receiptNo: r.order_id,
+      date: targetDate,
+      customerName: r.customer_name || 'Customer',
+      mobile: last10Digits(r.phone) || r.phone || '',
+      service: r.service_name || '',
+      totalFee: amt,
+      paidAmount: amt,
+      balance: 0,
+      payMode: r.payment_app || 'UPI',
+      notes: `UTR: ${r.utr_number}${r.remarks ? ' | ' + r.remarks : ''}`,
+      status: r.status || 'Paid - Ready for Form'
+    });
+  }
+
+  const combined = [...mainRows, ...localRows];
+  const sheetRows = combined.map((item) => ({
+    'Receipt No': item.receiptNo,
+    Date: item.date,
+    'Customer Name': item.customerName,
+    Mobile: item.mobile,
+    Service: item.service,
+    'Total Fee': item.totalFee,
+    'Paid Amount': item.paidAmount,
+    Balance: item.balance,
+    'Payment Mode': item.payMode,
+    'UTR / Notes': item.notes,
+    Status: item.status
+  }));
+
+  // Ensure headers still render cleanly even on a 0-order day
+  const worksheet =
+    sheetRows.length > 0
+      ? XLSX.utils.json_to_sheet(sheetRows)
+      : XLSX.utils.aoa_to_sheet([
+          [
+            'Receipt No',
+            'Date',
+            'Customer Name',
+            'Mobile',
+            'Service',
+            'Total Fee',
+            'Paid Amount',
+            'Balance',
+            'Payment Mode',
+            'UTR / Notes',
+            'Status'
+          ]
+        ]);
+
+  worksheet['!cols'] = [
+    { wch: 18 },
+    { wch: 12 },
+    { wch: 24 },
+    { wch: 14 },
+    { wch: 28 },
+    { wch: 11 },
+    { wch: 12 },
+    { wch: 11 },
+    { wch: 18 },
+    { wch: 42 },
+    { wch: 24 }
+  ];
+
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'Daily Orders');
+
+  const exportsDir = path.resolve(process.env.EXPORTS_DIR || './exports');
+  fs.mkdirSync(exportsDir, { recursive: true });
+  const fileName = `Abhimex_Bot_Report_${targetDate}.xlsx`;
+  const filePath = path.join(exportsDir, fileName);
+  XLSX.writeFile(workbook, filePath);
+
+  const totalPaid = combined.reduce((sum, x) => sum + Number(x.paidAmount || 0), 0);
+  const totalBilled = combined.reduce((sum, x) => sum + Number(x.totalFee || 0), 0);
+
+  return {
+    filePath,
+    fileName,
+    dateStr: targetDate,
+    totalOrders: combined.length,
+    totalPaid,
+    totalBilled
+  };
 }
 
 /**

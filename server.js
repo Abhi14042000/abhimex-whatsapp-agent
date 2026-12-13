@@ -6,6 +6,7 @@ import session from 'express-session';
 
 import {
   createService,
+  generateDailyOrdersExcel,
   getAllDocuments,
   getAllSessions,
   getCrmOrders,
@@ -298,6 +299,18 @@ app.post('/api/orders/:orderId/status', requireAuth, async (req, res) => {
   }
 });
 
+// Protected Daily Excel (.xlsx) Export Route
+app.get('/api/export-excel', requireAuth, (req, res) => {
+  try {
+    const requestedDate = req.query?.date ? String(req.query.date).trim() : undefined;
+    const report = generateDailyOrdersExcel(requestedDate);
+    res.download(report.filePath, report.fileName);
+  } catch (err) {
+    console.error('[API] Excel export error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Protected WhatsApp Connection Manager APIs
 app.get('/api/whatsapp/status', requireAuth, (_req, res) => {
   res.json(getWhatsAppStatus());
@@ -526,14 +539,19 @@ app.get('/', requireAuth, (_req, res) => {
 
     <!-- CRM Confirmed Orders -->
     <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+      <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-base font-bold text-slate-900">Confirmed CRM Orders</h2>
           <p class="text-xs text-slate-500">Auto-logged after strict receiver, date, amount & duplicate-UTR verification.</p>
         </div>
-        <a href="/assets/payment_qr.png" target="_blank" class="text-xs font-semibold text-indigo-600 hover:underline">
-          View Payment QR
-        </a>
+        <div class="flex items-center gap-3">
+          <a href="/api/export-excel" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition">
+            📥 Download Today's Excel
+          </a>
+          <a href="/assets/payment_qr.png" target="_blank" class="text-xs font-semibold text-indigo-600 hover:underline">
+            View Payment QR
+          </a>
+        </div>
       </div>
       <div class="overflow-x-auto">
         <table class="w-full text-left text-xs">
