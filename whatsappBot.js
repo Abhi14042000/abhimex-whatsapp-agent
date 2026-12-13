@@ -16,14 +16,22 @@ import makeWASocket, {
 
 import {
   addCollectedDocument,
+  checkAndRolloverTenantUsage,
   createCrmOrder,
+  DEFAULT_TENANT_ID,
   generateDailyOrdersExcel,
+  getAllActiveServices,
   getBotMeta,
   getMenuServices,
   getOrCreateSession,
   getOrdersByPhoneOrQuery,
+  getServices,
+  getTenantById,
+  incrementTenantAiUsage,
   isUtrUsed,
+  listTenants,
   logMessage,
+  markTenantQuota80AlertSent,
   resetSession,
   setBotMeta,
   updateSession
@@ -43,8 +51,8 @@ import {
 export { verifyMerchantReceiver };
 import { ensurePaymentQr } from './scripts/generate-qr.js';
 
-const AUTH_DIR = path.resolve(process.env.AUTH_DIR || './auth_info');
-const UPLOADS_DIR = path.resolve(process.env.UPLOADS_DIR || './uploads');
+const AUTH_SESSIONS_BASE = path.resolve(process.env.AUTH_SESSIONS_DIR || './auth_sessions');
+const UPLOADS_BASE = path.resolve(process.env.UPLOADS_DIR || './uploads');
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024; // 20 MB limit
 export const DEBOUNCE_MS = 3500; // 3.5-second per-customer batch debounce window
 
@@ -66,48 +74,62 @@ const RENT_EXTRA_DOCS = [
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'silent' });
 
-let activeSock = null;
-let reconnectTimer = null;
-let reconnectAttempts = 0;
-let pairingRequested = false;
-let currentSocketGen = 0;
-let pendingPairingPhone = '';
+// Multi-tenant Baileys runtime map: Map<tenantId, TenantBotRuntime>
+const tenantRuntimes = new Map();
 
-const botState = {
-  status: 'disconnected', // 'connecting' | 'qr_ready' | 'pairing_ready' | 'connected' | 'disconnected' | 'logged_out'
-  connectedPhone: null,
-  connectedName: null,
-  qrDataUrl: null,
-  pairingCode: null,
-  lastError: null,
-  updatedAt: new Date().toISOString()
-};
+export function getTenantRuntime(tenantId = DEFAULT_TENANT_ID) {
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  if (tenantRuntimes.has(tid)) {
+    return tenantRuntimes.get(tid);
+  }
+  const runtime = {
+    tenantId: tid,
+    sock: null,
+    reconnectTimer: null,
+    reconnectAttempts: 0,
+    pairingRequested: false,
+    currentSocketGen: 0,
+    pendingPairingPhone: '',
+    authDir: path.join(AUTH_SESSIONS_BASE, tid),
+    uploadsDir: tid === DEFAULT_TENANT_ID ? UPLOADS_BASE : path.join(UPLOADS_BASE, tid),
+    customerQueues: new Map(),
+    pendingBatches: new Map(),
+    botState: {
+      tenantId: tid,
+      status: 'disconnected', // 'connecting' | 'qr_ready' | 'pairing_ready' | 'connected' | 'disconnected' | 'logged_out'
+      connectedPhone: null,
+      connectedName: null,
+      qrDataUrl: null,
+      pairingCode: null,
+      lastError: null,
+      updatedAt: new Date().toISOString()
+    }
+  };
+  tenantRuntimes.set(tid, runtime);
+  return runtime;
+}
 
-// Per-customer sequential execution queue (post-debounce)
-const customerQueues = new Map();
-// Per-customer 3.5s debounce buffer
-const pendingBatches = new Map();
-
-function enqueueForCustomer(phone, taskFn) {
-  const previous = customerQueues.get(phone) || Promise.resolve();
+function enqueueForCustomer(runtime, phone, taskFn) {
+  const previous = runtime.customerQueues.get(phone) || Promise.resolve();
   const next = previous
     .catch(() => {})
     .then(taskFn)
     .finally(() => {
-      if (customerQueues.get(phone) === next) {
-        customerQueues.delete(phone);
+      if (runtime.customerQueues.get(phone) === next) {
+        runtime.customerQueues.delete(phone);
       }
     });
-  customerQueues.set(phone, next);
+  runtime.customerQueues.set(phone, next);
   return next;
 }
 
-export function getWhatsAppStatus() {
-  return { ...botState };
+export function getWhatsAppStatus(tenantId = DEFAULT_TENANT_ID) {
+  const runtime = getTenantRuntime(tenantId);
+  return { ...runtime.botState };
 }
 
-function setBotState(patch) {
-  Object.assign(botState, patch, { updatedAt: new Date().toISOString() });
+function setBotState(runtime, patch) {
+  Object.assign(runtime.botState, patch, { updatedAt: new Date().toISOString() });
 }
 
 function sanitizePhone(jidOrPhone) {
@@ -294,10 +316,11 @@ export const TOP_9_SERVICE_KEYS = [
   'birth_death_certificate'
 ];
 
-export function formatWelcomeMenuMessage(lang = 'mr') {
+export function formatWelcomeMenuMessage(lang = 'mr', tenant = null) {
+  const bizName = tenant?.business_name || 'Abhimex Multiservices';
   if (lang === 'en') {
     return (
-      `Namaskar! Welcome to *Abhimex Multiservices*. 🙏\n` +
+      `Namaskar! Welcome to *${bizName}*. 🙏\n` +
       `Please choose one option below (reply with 1, 2, or 3):\n\n` +
       `1️⃣ *New Service Enquiry / Apply*\n` +
       `2️⃣ *Track Application Status*\n` +
@@ -305,7 +328,7 @@ export function formatWelcomeMenuMessage(lang = 'mr') {
     );
   }
   return (
-    `नमस्कार! *Abhimex Multiservices* मध्ये आपले स्वागत आहे. 🙏\n` +
+    `नमस्कार! *${bizName}* मध्ये आपले स्वागत आहे. 🙏\n` +
     `कृपया खालीलपैकी एक पर्याय निवडा (1, 2 किंवा 3 पाठवा):\n\n` +
     `1️⃣ *नवीन सेवा माहिती / अर्ज (New Service Enquiry)*\n` +
     `2️⃣ *अर्जाचे स्टेटस पहा (Track Status)*\n` +
@@ -313,33 +336,37 @@ export function formatWelcomeMenuMessage(lang = 'mr') {
   );
 }
 
-export function formatOtherWorkEscalationMessage(lang = 'mr') {
+export function formatOtherWorkEscalationMessage(lang = 'mr', tenant = null) {
+  const phones = tenant?.office_phones || '8605192561 / 9075192561';
+  const address = tenant?.office_address || tenant?.business_name || 'Abhimex Multiservices, Benkar Wasti, Dhayari, Pune';
+  const hours = tenant?.office_hours || 'सकाळी १०:०० ते संध्याकाळी ८:००';
   if (lang === 'en') {
     return (
       `For any special work or personal guidance, please contact our office directly:\n` +
-      `📞 *8605192561 / 9075192561*\n` +
-      `📍 *Abhimex Multiservices, Benkar Wasti, Dhayari, Pune*\n` +
-      `⏰ Timing: 10:00 AM to 8:00 PM`
+      `📞 *${phones}*\n` +
+      `📍 *${address}*\n` +
+      `⏰ Timing: ${hours}`
     );
   }
   return (
     `इतर कोणत्याही विशेष कामासाठी किंवा मार्गदर्शनासाठी कृपया आमच्या ऑफिसशी थेट संपर्क साधा:\n` +
-    `📞 *8605192561 / 9075192561*\n` +
-    `📍 *Abhimex Multiservices, Benkar Wasti, Dhayari, Pune*\n` +
-    `⏰ वेळ: सकाळी १०:०० ते संध्याकाळी ८:००`
+    `📞 *${phones}*\n` +
+    `📍 *${address}*\n` +
+    `⏰ वेळ: ${hours}`
   );
 }
 
-export function formatUnlistedServiceMessage(lang = 'mr') {
+export function formatUnlistedServiceMessage(lang = 'mr', tenant = null) {
+  const phones = tenant?.office_phones || '8605192561 / 9075192561';
   if (lang === 'en') {
     return (
       `This service is currently not in our automated list. Please call our office number for exact fees and required documents:\n` +
-      `📞 *8605192561 / 9075192561*`
+      `📞 *${phones}*`
     );
   }
   return (
     `ही सेवा सध्या आमच्या ऑटोमॅटिक यादीत उपलब्ध नाही. या कामाच्या अचूक फी आणि कागदपत्रांच्या माहितीसाठी कृपया आमच्या ऑफिस नंबरवर कॉल करा:\n` +
-    `📞 *8605192561 / 9075192561*`
+    `📞 *${phones}*`
   );
 }
 
@@ -483,17 +510,22 @@ function applyRentAddon(session) {
   }
 
   const baseFee = Number(session.base_fee || session.service_fee || 0);
-  return updateSession(session.phone, {
-    base_fee: baseFee,
-    extra_fee: RENT_ADDON_FEE,
-    extra_reason: 'Sahamati Patra / Rent Agreement Add-on',
-    service_fee: baseFee + RENT_ADDON_FEE,
-    doc_rules: {
-      ...currentRules,
-      mandatory: nextMandatory,
-      any_of: nextAnyOf
-    }
-  });
+  const tid = session.tenant_id || DEFAULT_TENANT_ID;
+  return updateSession(
+    session.phone,
+    {
+      base_fee: baseFee,
+      extra_fee: RENT_ADDON_FEE,
+      extra_reason: 'Sahamati Patra / Rent Agreement Add-on',
+      service_fee: baseFee + RENT_ADDON_FEE,
+      doc_rules: {
+        ...currentRules,
+        mandatory: nextMandatory,
+        any_of: nextAnyOf
+      }
+    },
+    tid
+  );
 }
 
 function mergeExtractedData(existing = {}, incoming = {}, docKey) {
@@ -536,10 +568,11 @@ function mergeTextFields(existing = {}, incomingTextFields = {}) {
 /**
  * Triggers the Two-Step Sequential Document Verification confirmation + 2s delay + Payment QR dispatch.
  */
-async function triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName) {
+async function triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName, tenant = null) {
+  const tid = tenant?.id || session.tenant_id || DEFAULT_TENANT_ID;
   const lang = session.preferred_lang || 'mr';
   if (session.state !== 'AWAITING_PAYMENT') {
-    session = updateSession(phone, { state: 'AWAITING_PAYMENT' });
+    session = updateSession(phone, { state: 'AWAITING_PAYMENT' }, tid);
   }
 
   const verifiedName =
@@ -555,9 +588,9 @@ async function triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushNa
         `📄 *सेवा:* ${session.service_name}\n` +
         `सर्व आवश्यक कागदपत्रे पूर्ण आहेत.`;
 
-  await safeSendText(sock, jid, verifiedMsg, phone);
+  await safeSendText(sock, jid, verifiedMsg, phone, tid);
   await new Promise((r) => setTimeout(r, 2000));
-  await sendPaymentQrPrompt(sock, jid, session);
+  await sendPaymentQrPrompt(sock, jid, session, '', tenant);
   return session;
 }
 
@@ -613,21 +646,86 @@ export function verifyPaymentDateIst(paymentDate, paymentTime = null) {
   };
 }
 
-async function safeSendText(sock, jid, text, phoneForLog = null) {
+async function safeSendText(sock, jid, text, phoneForLog = null, tenantId = DEFAULT_TENANT_ID) {
   try {
     await sock.sendMessage(jid, { text });
     if (phoneForLog) {
-      logMessage(phoneForLog, 'out', 'text', text);
+      logMessage(phoneForLog, 'out', 'text', text, tenantId);
     }
   } catch (err) {
-    console.error(`[WA] Failed sending text to ${jid}:`, err.message);
+    console.error(`[WA][${tenantId}] Failed sending text to ${jid}:`, err.message);
   }
 }
 
-async function sendPaymentQrPrompt(sock, jid, session, prefixLine = '') {
-  const qrPath = await ensurePaymentQr();
+export function getTenantLockMessage(tenant, _lang = 'mr') {
+  const phones = tenant?.office_phones || tenant?.owner_phone || '8605192561 / 9075192561';
+  return `सध्या आमची ऑटोमॅटिक सेवा तात्पुरती बंद आहे. कृपया अधिक माहितीसाठी आमच्या ऑफिस नंबरवर संपर्क साधा: 📞 ${phones}`;
+}
+
+async function notifyTenantQuota80(sock, tenant) {
+  const ownerPhone = sanitizePhone(tenant?.owner_phone || '');
+  if (!sock || !ownerPhone) return;
+  const ownerJid = `${ownerPhone}@s.whatsapp.net`;
+  const alertMsg =
+    `⚠️ *${tenant.business_name} — AI Quota 80% Alert*\n` +
+    `तुमच्या मासिक AI मर्यादेपैकी ८०% (${tenant.ai_calls_used} / ${tenant.monthly_ai_limit} calls) वापरले गेले आहेत.\n` +
+    `कृपया अखंड सेवेसाठी तुमचा प्लॅन टॉप-अप करा किंवा Dashboard मध्ये तुमची स्वतःची Gemini API Key (BYOK) जोडा.`;
+  await safeSendText(sock, ownerJid, alertMsg, ownerPhone, tenant.id);
+}
+
+/**
+ * Enforces subscription active/expiry lock, monthly quota rollover, Managed 100% hard-stop,
+ * BYOK bypass, usage counter increment, and 80% one-time owner alert around Gemini API calls.
+ */
+export async function runGuardedGeminiCall(sock, tenant, lang, fn) {
+  const tid = tenant?.id || DEFAULT_TENANT_ID;
+  const freshTenant = checkAndRolloverTenantUsage(tid);
+  const todayIst = getTodayIstDate();
+
+  if (!freshTenant || freshTenant.status === 'suspended' || freshTenant.expiry_date < todayIst) {
+    const err = new Error('Tenant subscription suspended or expired');
+    err.isTenantLocked = true;
+    err.tenant = freshTenant || tenant;
+    throw err;
+  }
+
+  const hasValidByok =
+    freshTenant.api_mode === 'byok' && Boolean(String(freshTenant.byok_gemini_key || '').trim());
+
+  if (!hasValidByok && freshTenant.ai_calls_used >= freshTenant.monthly_ai_limit) {
+    const err = new Error('Tenant monthly managed AI quota exhausted');
+    err.isMonthlyLimitReached = true;
+    err.tenant = freshTenant;
+    throw err;
+  }
+
+  const result = await fn(freshTenant);
+
+  const afterTenant = incrementTenantAiUsage(tid);
+  if (
+    !hasValidByok &&
+    afterTenant &&
+    afterTenant.monthly_ai_limit > 0 &&
+    afterTenant.ai_calls_used >= Math.floor(afterTenant.monthly_ai_limit * 0.8) &&
+    !afterTenant.quota_80_alert_sent
+  ) {
+    markTenantQuota80AlertSent(tid);
+    await notifyTenantQuota80(sock, afterTenant);
+  }
+
+  return result;
+}
+
+async function sendPaymentQrPrompt(sock, jid, session, prefixLine = '', tenant = null) {
+  const tid = tenant?.id || session.tenant_id || DEFAULT_TENANT_ID;
+  const resolvedTenant = tenant || getTenantById(tid);
+  let qrPath = resolvedTenant?.qr_image_path ? path.resolve(resolvedTenant.qr_image_path) : '';
+  if (!qrPath || !fs.existsSync(qrPath)) {
+    qrPath = tid === DEFAULT_TENANT_ID ? await ensurePaymentQr() : '';
+  }
+
   const isEn = session.preferred_lang === 'en';
-  const { merchantName, merchantUpi, bankDetails } = getConfiguredMerchantInfo();
+  const { merchantName, merchantUpi, bankDetails } = getConfiguredMerchantInfo(resolvedTenant);
   const totalFee = getEffectiveFee(session);
   const feeText = formatFeeSummary(session, session.preferred_lang || 'mr');
 
@@ -660,19 +758,26 @@ async function sendPaymentQrPrompt(sock, jid, session, prefixLine = '') {
   const caption = prefixLine ? `${prefixLine}\n\n${body}` : body;
 
   try {
-    const imageBuffer = fs.readFileSync(qrPath);
-    await sock.sendMessage(jid, { image: imageBuffer, caption });
-    logMessage(session.phone, 'out', 'image', `[PAYMENT_QR] ${caption}`);
+    if (qrPath && fs.existsSync(qrPath)) {
+      const imageBuffer = fs.readFileSync(qrPath);
+      await sock.sendMessage(jid, { image: imageBuffer, caption });
+      logMessage(session.phone, 'out', 'image', `[PAYMENT_QR] ${caption}`, tid);
+      return;
+    }
+    await safeSendText(sock, jid, caption, session.phone, tid);
   } catch (err) {
-    console.error('[WA] Failed sending payment QR image, falling back to text:', err.message);
-    await safeSendText(sock, jid, caption, session.phone);
+    console.error(`[WA][${tid}] Failed sending payment QR image, falling back to text:`, err.message);
+    await safeSendText(sock, jid, caption, session.phone, tid);
   }
 }
 
-async function notifyOwner(sock, order) {
-  const ownerPhone = sanitizePhone(process.env.OWNER_PHONE || '918605192561');
+async function notifyOwner(sock, order, tenant = null) {
+  const tid = tenant?.id || order.tenant_id || DEFAULT_TENANT_ID;
+  const resolvedTenant = tenant || getTenantById(tid);
+  const ownerPhone = sanitizePhone(resolvedTenant?.owner_phone || process.env.OWNER_PHONE || '918605192561');
   if (!ownerPhone) return;
 
+  const bizName = resolvedTenant?.business_name || 'Abhimex Multiservices';
   const ownerJid = `${ownerPhone}@s.whatsapp.net`;
   const extracted = order.extracted_data || {};
 
@@ -681,7 +786,7 @@ async function notifyOwner(sock, order) {
     : '';
 
   const alertText =
-    `🔔 *NEW CONFIRMED ORDER - Abhimex Multiservices*\n\n` +
+    `🔔 *NEW CONFIRMED ORDER - ${bizName}*\n\n` +
     receiptLine +
     `🆔 *Order ID:* ${order.order_id}\n` +
     `👤 *Customer:* ${order.customer_name}\n` +
@@ -697,57 +802,163 @@ async function notifyOwner(sock, order) {
     `• DOB: ${extracted.dob || 'N/A'}\n` +
     `• Address: ${extracted.address || 'N/A'}`;
 
-  await safeSendText(sock, ownerJid, alertText, ownerPhone);
+  await safeSendText(sock, ownerJid, alertText, ownerPhone, tid);
 }
 
-function buildApiErrorReply(err, lang = 'mr') {
-  if (isQuotaExceededError(err)) {
-    return lang === 'en'
-      ? `⚠️ Our automated AI assistant has reached its temporary limit. Please call our office directly for immediate assistance:\n📞 *8605192561 / 9075192561*\n📍 *Abhimex Multiservices, Benkar Wasti, Dhayari, Pune*`
-      : `⚠️ सध्या आमची ऑटोमॅटिक सेवा तात्पुरती मर्यादेवर आली आहे. कृपया त्वरित मदतीसाठी थेट आमच्या ऑफिस नंबरवर कॉल करा:\n📞 *8605192561 / 9075192561*\n📍 *Abhimex Multiservices, Benkar Wasti, Dhayari, Pune*`;
-  }
-  const isMissingKey = err?.code === 'MISSING_API_KEY';
+export function getQuotaExhaustedMessage(tenant = null, lang = 'mr') {
+  const phones = tenant?.office_phones || '8605192561 / 9075192561';
+  const bizName = tenant?.business_name || 'Abhimex Multiservices';
+  const address = (tenant?.office_address && String(tenant.office_address).trim()) || bizName;
+
   if (lang === 'en') {
-    return isMissingKey
-      ? '⚠️ AI system is currently being configured by the admin. Please try again shortly or call Abhimex Multiservices: 8605192561 / 9075192561.'
-      : '⚠️ Our AI verification server is temporarily busy. Please try sending your message again in 1 minute, or call 8605192561 / 9075192561.';
+    return (
+      `⚠️ Our monthly automated AI service limit has been reached. Please contact our office directly for your enquiry:\n` +
+      `📞 *${phones}*\n` +
+      `📍 *${address}*`
+    );
   }
-  return isMissingKey
-    ? '⚠️ प्रणाली सध्या सुरू केली जात आहे. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा किंवा संपर्क साधा: 8605192561 / 9075192561.'
-    : '⚠️ सर्व्हर सध्या व्यस्त आहे. कृपया १ मिनिटाने पुन्हा मेसेज किंवा फोटो पाठवा, किंवा कॉल करा: 8605192561 / 9075192561.';
+  return (
+    `⚠️ आमची या महिन्याची ऑटोमॅटिक AI सेवा मर्यादा पूर्ण झाली आहे. कृपया आपल्या कामाच्या चौकशीसाठी आमच्या ऑफिस नंबरवर थेट संपर्क साधा:\n` +
+    `📞 *${phones}*\n` +
+    `📍 *${address}*`
+  );
 }
 
-async function notifyOwnerQuotaExceeded() {
-  if (!activeSock || botState.status !== 'connected') return;
-  const ownerPhone = sanitizePhone(process.env.OWNER_PHONE || '918605192561');
+function buildApiErrorReply(err, lang = 'mr', tenant = null) {
+  if (err?.isTenantLocked) {
+    return getTenantLockMessage(err.tenant || tenant, lang);
+  }
+  const t = err?.tenant || tenant;
+  const phones = t?.office_phones || '8605192561 / 9075192561';
+  const bizName = t?.business_name || 'Abhimex Multiservices';
+  const address = (t?.office_address && String(t.office_address).trim()) || bizName;
+
+  if (err?.isMonthlyLimitReached) {
+    return getQuotaExhaustedMessage(t, lang);
+  }
+  if (isQuotaExceededError(err)) {
+    return getQuotaExhaustedMessage(t, lang);
+  }
+  if (lang === 'en') {
+    return (
+      `Please send *Hi* for the main menu or contact our office directly:\n` +
+      `📞 *${phones}*\n` +
+      `📍 *${address}*`
+    );
+  }
+  return (
+    `कृपया मुख्य मेनूसाठी *Hi* पाठवा किंवा थेट ऑफिसशी संपर्क साधा:\n` +
+    `📞 *${phones}*\n` +
+    `📍 *${address}*`
+  );
+}
+
+async function notifyOwnerQuotaExceeded(_err, tenantId = DEFAULT_TENANT_ID) {
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const runtime = getTenantRuntime(tid);
+  if (!runtime.sock || runtime.botState.status !== 'connected') return;
+  const tenant = getTenantById(tid);
+  const ownerPhone = sanitizePhone(tenant?.owner_phone || process.env.OWNER_PHONE || '918605192561');
   if (!ownerPhone) return;
   const ownerJid = `${ownerPhone}@s.whatsapp.net`;
   const alertMsg =
-    `⚠️ *Abhimex Bot Alert: Gemini API Daily Limit Reached (429)!*\n` +
+    `⚠️ *${tenant?.business_name || 'Abhimex'} Bot Alert: Gemini API Daily Limit Reached (429)!*\n` +
     `कृपया Google AI Studio मध्ये API Quota किंवा Billing तपासा. तोपर्यंत ग्राहकांना ऑफिस नंबरवर कॉल करण्याचा मेसेज जात आहे.`;
-  await safeSendText(activeSock, ownerJid, alertMsg, ownerPhone);
+  await safeSendText(runtime.sock, ownerJid, alertMsg, ownerPhone, tid);
 }
 
 setQuotaAlertHandler(notifyOwnerQuotaExceeded);
 
-export function isStaffPhone(phone) {
+export async function lookupOrderStatus(query, tenantId = DEFAULT_TENANT_ID) {
+  return getOrdersByPhoneOrQuery(query, null, tenantId);
+}
+
+export function isPureGreeting(text) {
+  const clean = String(text || '').trim().replace(/[!.,?\s]+$/g, '');
+  return /^(h+e+y+|h+i+|h+e+l+o+|nam+ask+a+r+|नमस्कार|menu|start)$/i.test(clean);
+}
+
+const LOCAL_SERVICE_KEYWORDS = [
+  { keyHints: ['shop_act', 'gumasta'], keywords: ['shop act', 'shopact', 'gumasta', 'शॉप', 'गुमास्ता'] },
+  { keyHints: ['udyam'], keywords: ['udyam', 'udyog', 'msme', 'उद्यम'] },
+  { keyHints: ['food', 'fssai'], keywords: ['food', 'fssai', 'फूड'] },
+  { keyHints: ['police'], keywords: ['police', 'pcc', 'character', 'पोलीस'] },
+  { keyHints: ['two_wheeler'], keywords: ['two wheeler', '2 wheeler', '2wheeler', 'bike', 'दुचाकी'] },
+  { keyHints: ['driving_licence', 'two_wheeler'], keywords: ['driving', 'licence', 'license', 'dl', 'll', 'ड्रायव्हिंग', 'लायसन्स'] },
+  { keyHints: ['gazette'], keywords: ['gazette', 'gazzete', 'gazet', 'name change', 'राजपत्र', 'गॅझेट'] },
+  { keyHints: ['pan'], keywords: ['pan card', 'pancard', 'pan', 'पॅन'] },
+  { keyHints: ['aadhaar', 'aadhar'], keywords: ['aadhaar', 'aadhar', 'adhaar', 'adhar', 'आधार'] },
+  { keyHints: ['income'], keywords: ['income', 'utpann', 'utpanna', 'उत्पन्न'] },
+  { keyHints: ['domicile'], keywords: ['domicile', 'nationality', 'rahivasi', 'रहिवासी', 'अधिवास'] },
+  { keyHints: ['caste'], keywords: ['caste', 'jati', 'जाती'] },
+  { keyHints: ['non_creamy'], keywords: ['non creamy', 'non-creamy', 'ncl', 'नॉन-क्रिमी'] },
+  { keyHints: ['rent_agreement'], keywords: ['rent', 'agreement', 'रेंट', 'भाडे'] }
+];
+
+export function matchServiceLocally(text, activeServices = []) {
+  const clean = String(text || '').toLowerCase().trim();
+  if (!clean || !Array.isArray(activeServices) || activeServices.length === 0) return null;
+
+  for (const rule of LOCAL_SERVICE_KEYWORDS) {
+    const hasKeyword = rule.keywords.some((kw) => {
+      if (/^[a-z0-9 ]+$/.test(kw) && kw.length <= 4) {
+        return new RegExp(`\\b${kw}\\b`, 'i').test(clean);
+      }
+      return clean.includes(kw);
+    });
+    if (!hasKeyword) continue;
+
+    const matched = activeServices.find((svc) => {
+      const hay = `${svc.service_key} ${svc.name} ${svc.name_mr || ''}`.toLowerCase();
+      return rule.keyHints.some((hint) => hay.includes(hint));
+    });
+    if (matched) return matched;
+  }
+
+  // Fallback token/title match across custom services
+  for (const svc of activeServices) {
+    const tokens = String(svc.name || '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 4 && !['card', 'certificate', 'change', 'service', 'work'].includes(t));
+    if (tokens.some((tok) => new RegExp(`\\b${tok}\\b`, 'i').test(clean))) {
+      return svc;
+    }
+  }
+
+  return null;
+}
+
+export function isStaffPhone(phone, tenant = null) {
   const sender10 = sanitizePhone(phone).slice(-10);
   if (sender10.length !== 10) return false;
-  const staffList = String(process.env.STAFF_PHONES || '')
-    .split(',')
+
+  const dynamicNums = [];
+  if (tenant?.owner_phone) {
+    dynamicNums.push(...String(tenant.owner_phone).split(/[,/|\s]+/));
+  }
+  if (tenant?.office_phones) {
+    dynamicNums.push(...String(tenant.office_phones).split(/[,/|\s]+/));
+  }
+  if (!tenant || tenant.id === DEFAULT_TENANT_ID) {
+    dynamicNums.push(...String(process.env.STAFF_PHONES || '').split(','));
+  }
+
+  const staffList = dynamicNums
     .map((p) => sanitizePhone(p).slice(-10))
     .filter((p) => p.length === 10);
   return staffList.includes(sender10);
 }
 
-export function formatOrderStatusReply(orders, lang = 'mr', lookupQuery = null, isStaff = false) {
+export function formatOrderStatusReply(orders, lang = 'mr', lookupQuery = null, isStaff = false, tenant = null) {
   const isEn = lang === 'en';
+  const bizName = tenant?.business_name || 'Abhimex';
   if (!orders || orders.length === 0) {
     if (isStaff && !lookupQuery) {
-      return '🔐 *Abhimex Office CRM Lookup:*\nKrupaya customer cha *10-digit Mobile Number*, *Receipt No*, *Token No*, kiva *Customer Name* pathva.';
+      return `🔐 *${bizName} Office CRM Lookup:*\nKrupaya customer cha *10-digit Mobile Number*, *Receipt No*, *Token No*, kiva *Customer Name* pathva.`;
     }
     if (isStaff && lookupQuery) {
-      return `🔍 *${lookupQuery}* साठी Abhimex CRM मध्ये कोणतीही नोंद आढळली नाही.\nकृपया बरोबर *10-digit Mobile Number*, *Receipt No*, *Token No*, किंवा *Customer Name* तपासून पुन्हा पाठवा.`;
+      return `🔍 *${lookupQuery}* साठी ${bizName} CRM मध्ये कोणतीही नोंद आढळली नाही.\nकृपया बरोबर *10-digit Mobile Number*, *Receipt No*, *Token No*, किंवा *Customer Name* तपासून पुन्हा पाठवा.`;
     }
     if (lookupQuery) {
       return isEn
@@ -784,22 +995,25 @@ export function formatOrderStatusReply(orders, lang = 'mr', lookupQuery = null, 
   });
 
   const header = isEn
-    ? `📋 *Abhimex CRM Status (${orders.length} found):*`
-    : `📋 *अभिमेक्स CRM अर्ज स्थिती (${orders.length} नोंद आढळली):*`;
+    ? `📋 *${bizName} CRM Status (${orders.length} found):*`
+    : `📋 *${bizName} अर्ज स्थिती (${orders.length} नोंद आढळली):*`;
 
   return `${header}\n\n${blocks.join('\n\n──────────\n\n')}`;
 }
 
 /**
  * Sends a proactive WhatsApp update to the customer when admin changes order status
- * to `Approved - Ready to Collect` or `Completed`.
+ * to `Ready`, `Approved - Ready to Collect`, or `Completed`.
  */
-export async function sendOrderStatusNotification(order) {
+export async function sendOrderStatusNotification(order, tenantId = DEFAULT_TENANT_ID) {
+  const tid = String(tenantId || order?.tenant_id || DEFAULT_TENANT_ID);
+  const runtime = getTenantRuntime(tid);
+  const tenant = getTenantById(tid);
   if (!order?.phone) {
     return { sent: false, reason: 'Order has no customer phone number' };
   }
-  if (!activeSock || botState.status !== 'connected') {
-    return { sent: false, reason: 'WhatsApp bot is not connected' };
+  if (!runtime.sock || runtime.botState.status !== 'connected') {
+    return { sent: false, reason: 'WhatsApp bot is not connected for this business' };
   }
 
   const cleanPhone = sanitizePhone(order.phone);
@@ -807,6 +1021,8 @@ export async function sendOrderStatusNotification(order) {
     return { sent: false, reason: 'Invalid customer phone number' };
   }
 
+  const bizName = tenant?.business_name || 'Abhimex Multiservices';
+  const address = tenant?.office_address || bizName;
   const jid = `${cleanPhone}@s.whatsapp.net`;
   const remarksLine =
     order.remarks && String(order.remarks).trim()
@@ -814,33 +1030,33 @@ export async function sendOrderStatusNotification(order) {
       : '';
 
   let msg;
-  if (order.status === 'Approved - Ready to Collect') {
+  if (order.status === 'Approved - Ready to Collect' || order.status === 'Ready') {
     msg =
       `🎉 *अभिनंदन ${order.customer_name || ''}! तुमचे काम पूर्ण होऊन तयार आहे!*\n\n` +
       `🆔 *Order ID:* ${order.order_id}\n` +
       `📄 *सेवा:* ${order.service_name}\n` +
       `📌 *स्थिती:* ${order.status}${remarksLine}\n\n` +
-      `📍 कृपया *अभिमेक्स मल्टीसर्व्हिसेस, धायरी, पुणे* येथे येऊन तुमचे कागदपत्रे / प्रमाणपत्र घेऊन जा. 🙏`;
+      `📍 कृपया *${address}* येथे येऊन तुमचे कागदपत्रे / प्रमाणपत्र घेऊन जा. 🙏`;
   } else {
     msg =
-      `✅ *ऑर्डर अपडेट — अभिमेक्स मल्टीसर्व्हिसेस*\n\n` +
+      `✅ *ऑर्डर अपडेट — ${bizName}*\n\n` +
       `🆔 *Order ID:* ${order.order_id}\n` +
       `📄 *सेवा:* ${order.service_name}\n` +
       `📌 *स्थिती:* ${order.status}${remarksLine}\n\n` +
-      `अभिमेक्स मल्टीसर्व्हिसेस (धायरी, पुणे) निवडल्याबद्दल धन्यवाद! 🙏`;
+      `*${bizName}* निवडल्याबद्दल धन्यवाद! 🙏`;
   }
 
   try {
-    await activeSock.sendMessage(jid, { text: msg });
-    logMessage(cleanPhone, 'out', 'text', msg);
+    await runtime.sock.sendMessage(jid, { text: msg });
+    logMessage(cleanPhone, 'out', 'text', msg, tid);
     return { sent: true };
   } catch (err) {
-    console.error(`[WA] Failed sending status notification to ${cleanPhone}:`, err.message);
+    console.error(`[WA][${tid}] Failed sending status notification to ${cleanPhone}:`, err.message);
     return { sent: false, reason: err.message };
   }
 }
 
-async function downloadAndSaveMedia(sock, phone, item, sessionState) {
+async function downloadAndSaveMedia(sock, phone, item, sessionState, runtime) {
   const { envelope, unwrapped } = item;
   const isImage = Boolean(unwrapped.imageMessage);
   const isDoc = Boolean(unwrapped.documentMessage);
@@ -875,7 +1091,7 @@ async function downloadAndSaveMedia(sock, phone, item, sessionState) {
       { logger, reuploadRequest: sock.updateMediaMessage }
     );
   } catch (err) {
-    console.error(`[WA] Media download error for ${phone}:`, err.message);
+    console.error(`[WA][${runtime.tenantId}] Media download error for ${phone}:`, err.message);
     return { errorType: 'DOWNLOAD_FAILED' };
   }
 
@@ -883,7 +1099,7 @@ async function downloadAndSaveMedia(sock, phone, item, sessionState) {
     return { errorType: 'EMPTY' };
   }
 
-  const customerUploadDir = path.join(UPLOADS_DIR, phone);
+  const customerUploadDir = path.join(runtime.uploadsDir, phone);
   fs.mkdirSync(customerUploadDir, { recursive: true });
 
   const normalizedMime = isSupportedPdf ? 'application/pdf' : mimeType;
@@ -898,7 +1114,7 @@ async function downloadAndSaveMedia(sock, phone, item, sessionState) {
   const filePath = path.join(customerUploadDir, fileName);
   fs.writeFileSync(filePath, buffer);
 
-  logMessage(phone, 'in', isSupportedPdf ? 'document' : 'image', filePath);
+  logMessage(phone, 'in', isSupportedPdf ? 'document' : 'image', filePath, runtime.tenantId);
 
   return {
     ok: true,
@@ -916,25 +1132,30 @@ async function downloadAndSaveMedia(sock, phone, item, sessionState) {
 /**
  * Verifies a single uploaded payment receipt with strict amount, receiver name/UPI, today's date, and UTR uniqueness.
  */
-async function processPaymentReceiptFile(sock, jid, phone, session, saved, pushName) {
+async function processPaymentReceiptFile(sock, jid, phone, session, saved, pushName, tenant) {
+  const tid = tenant?.id || session.tenant_id || DEFAULT_TENANT_ID;
   const lang = session.preferred_lang || 'mr';
   const expectedFee = getEffectiveFee(session);
 
-  const paymentResult = await verifyPaymentScreenshot({
-    filePath: saved.filePath,
-    mimeType: saved.normalizedMime,
-    expectedAmount: expectedFee,
-    session
-  });
+  const paymentResult = await runGuardedGeminiCall(sock, tenant, lang, (freshTenant) =>
+    verifyPaymentScreenshot({
+      filePath: saved.filePath,
+      mimeType: saved.normalizedMime,
+      expectedAmount: expectedFee,
+      session,
+      tenant: freshTenant
+    })
+  );
 
   if (!paymentResult.is_valid_upi_receipt || paymentResult.payment_status !== 'SUCCESS') {
     return { ok: false, message: paymentResult.reply_message };
   }
 
   // 1. Strict Receiver Name & UPI ID check
-  const receiverCheck = verifyMerchantReceiver(paymentResult.receiver_name, paymentResult.receiver_upi);
+  const receiverCheck = verifyMerchantReceiver(paymentResult.receiver_name, paymentResult.receiver_upi, tenant);
   if (!receiverCheck.ok) {
-    const allowedDisplay = process.env.MERCHANT_NAME || 'Abhimex Multiservices / Gaikwad Abhishek';
+    const { merchantName } = getConfiguredMerchantInfo(tenant);
+    const allowedDisplay = merchantName.split(',')[0].trim() || tenant?.business_name || 'Merchant Account';
     const msg =
       lang === 'en'
         ? `🚫 *Wrong Payment Account Detected!*\n` +
@@ -977,7 +1198,7 @@ async function processPaymentReceiptFile(sock, jid, phone, session, saved, pushN
     return { ok: false, message: msg };
   }
 
-  const duplicate = isUtrUsed(cleanUtr);
+  const duplicate = isUtrUsed(cleanUtr, tid);
   if (duplicate) {
     const msg =
       lang === 'en'
@@ -998,6 +1219,7 @@ async function processPaymentReceiptFile(sock, jid, phone, session, saved, pushN
   const paidAmt = Number(paymentResult.paid_amount ?? expectedFee);
 
   const order = createCrmOrder({
+    tenant_id: tid,
     customer_name: customerName,
     phone,
     service_id: session.service_id,
@@ -1013,8 +1235,9 @@ async function processPaymentReceiptFile(sock, jid, phone, session, saved, pushN
     docs_folder_path: saved.customerUploadDir
   });
 
-  await notifyOwner(sock, order);
+  await notifyOwner(sock, order, tenant);
 
+  const bizDisplay = tenant?.office_address || tenant?.business_name || 'Abhimex Multiservices (Dhayari, Pune)';
   const crmReceiptLineEn = order.main_crm_receipt_no
     ? `🧾 *CRM Receipt No:* #${order.main_crm_receipt_no}\n`
     : '';
@@ -1032,7 +1255,7 @@ async function processPaymentReceiptFile(sock, jid, phone, session, saved, pushN
         `💰 *Amount Paid:* ₹${order.amount}\n` +
         `🔢 *UTR Number:* ${order.utr_number} (${order.payment_app})\n` +
         `📌 *Status:* ${order.status}\n\n` +
-        `Our team at *Abhimex Multiservices (Dhayari, Pune)* has received your documents and will begin processing immediately.\n` +
+        `Our team at *${bizDisplay}* has received your documents and will begin processing immediately.\n` +
         `Your session is now closed — message anytime to apply for another service! 🙏`
       : `✅ *पेमेंट यशस्वीरित्या तपासले आणि ऑर्डर कन्फर्म झाली आहे!*\n\n` +
         crmReceiptLineMr +
@@ -1042,10 +1265,10 @@ async function processPaymentReceiptFile(sock, jid, phone, session, saved, pushN
         `💰 *भरलेले शुल्क:* ₹${order.amount}\n` +
         `🔢 *UTR नंबर:* ${order.utr_number} (${order.payment_app})\n` +
         `📌 *स्थिती:* ${order.status}\n\n` +
-        `*अभिमेक्स मल्टीसर्व्हिसेस (धायरी, पुणे)* कडे तुमची कागदपत्रे पोहोचली आहेत. लवकरच फॉर्मची प्रक्रिया सुरू केली जाईल.\n` +
+        `*${bizDisplay}* कडे तुमची कागदपत्रे पोहोचली आहेत. लवकरच फॉर्मची प्रक्रिया सुरू केली जाईल.\n` +
         `नवीन सेवेसाठी तुम्ही कधीही पुन्हा मेसेज करू शकता! 🙏`;
 
-  await safeSendText(sock, jid, receiptMsg, phone);
+  await safeSendText(sock, jid, receiptMsg, phone, tid);
   return { ok: true, order };
 }
 
@@ -1053,41 +1276,63 @@ async function processPaymentReceiptFile(sock, jid, phone, session, saved, pushN
  * Processes a debounced 3.5s batch of messages (text, images, PDFs) for one customer,
  * sending at most ONE consolidated reply for the entire batch.
  */
-export async function processCustomerBatch(sock, jid, phone, items, pushName) {
-  let session = getOrCreateSession(phone, pushName);
+export async function processCustomerBatch(
+  sock,
+  jid,
+  phone,
+  items,
+  pushName,
+  tenantId = DEFAULT_TENANT_ID
+) {
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const runtime = getTenantRuntime(tid);
+  let tenant = checkAndRolloverTenantUsage(tid);
+  runtime.tenant = tenant;
+  let session = getOrCreateSession(phone, pushName, tid);
 
   const textParts = items.filter((i) => i.text).map((i) => i.text);
   const mediaItems = items.filter((i) => i.hasMedia);
   const unsupportedCount = items.filter((i) => i.isUnsupportedMedia).length;
   const combinedText = textParts.join('\n').trim();
 
+  // SaaS Guardrail 1: Subscription expiry or suspended check BEFORE any customer reply or Gemini call
+  const todayIst = getTodayIstDate();
+  if (!tenant || tenant.status === 'suspended' || tenant.expiry_date < todayIst) {
+    if (combinedText) {
+      logMessage(phone, 'in', 'text', combinedText, tid);
+    }
+    await safeSendText(sock, jid, getTenantLockMessage(tenant, session.preferred_lang || 'mr'), phone, tid);
+    return;
+  }
+
   // Step 1: Process text first (if any) to update language, menu step, service selection, or rent add-on
   let textAiResult = null;
   if (combinedText) {
-    logMessage(phone, 'in', 'text', combinedText);
-    session = updateSession(phone, { last_message: combinedText });
-    const staffSender = isStaffPhone(phone);
+    logMessage(phone, 'in', 'text', combinedText, tid);
+    session = updateSession(phone, { last_message: combinedText }, tid);
+    const staffSender = isStaffPhone(phone, tenant);
 
     // Follow-up Office CRM Lookup mode: staff replied after "Status check" prompt with mobile/name/receipt/token
     if (staffSender && session.awaiting_staff_lookup && mediaItems.length === 0) {
-      session = updateSession(phone, { awaiting_staff_lookup: false, menu_step: 'NONE' });
+      session = updateSession(phone, { awaiting_staff_lookup: false, menu_step: 'NONE' }, tid);
       if (/^(cancel|exit|reset|band kara|नको)$/i.test(combinedText)) {
-        await safeSendText(sock, jid, '✅ Office CRM lookup closed.', phone);
+        await safeSendText(sock, jid, '✅ Office CRM lookup closed.', phone, tid);
         return;
       }
-      const orders = await getOrdersByPhoneOrQuery(combinedText, null);
+      const orders = await getOrdersByPhoneOrQuery(combinedText, null, tid);
       await safeSendText(
         sock,
         jid,
-        formatOrderStatusReply(orders, session.preferred_lang || 'mr', combinedText, true),
-        phone
+        formatOrderStatusReply(orders, session.preferred_lang || 'mr', combinedText, true, tenant),
+        phone,
+        tid
       );
       return;
     }
 
     // Fast deterministic QR resend when already AWAITING_PAYMENT and customer asks for QR/UPI/payment link
     if (session.state === 'AWAITING_PAYMENT' && mediaItems.length === 0 && isAskingForPaymentQr(combinedText, null)) {
-      await sendPaymentQrPrompt(sock, jid, session);
+      await sendPaymentQrPrompt(sock, jid, session, '', tenant);
       return;
     }
 
@@ -1102,52 +1347,103 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
           (/^\d{10,12}$/.test(combinedText.replace(/\s+/g, '')) || /^#?\d{3,6}$/.test(combinedText))))
     ) {
       const cleanQuery = combinedText.replace(/\s+/g, '');
-      const orders = await getOrdersByPhoneOrQuery(cleanQuery, null);
+      const orders = await getOrdersByPhoneOrQuery(cleanQuery, null, tid);
       await safeSendText(
         sock,
         jid,
-        formatOrderStatusReply(orders, session.preferred_lang || 'mr', cleanQuery, staffSender),
-        phone
+        formatOrderStatusReply(orders, session.preferred_lang || 'mr', cleanQuery, staffSender, tenant),
+        phone,
+        tid
       );
       return;
     }
 
-    // Fast deterministic 3-Option Main Menu & Top-9 Service Menu navigation when IDLE
-    if ((session.state === 'IDLE' || !session.service_id) && mediaItems.length === 0) {
-      const langNow = session.preferred_lang || 'mr';
+    // Always reset to 3-Option Welcome Menu on pure greeting (including elongated forms like "heeyyyy", "hiiii", "hellooo")
+    if (mediaItems.length === 0 && isPureGreeting(combinedText)) {
+      session = resetSession(phone, tid);
+      session = updateSession(phone, { menu_step: 'MAIN_MENU', awaiting_staff_lookup: false, awaiting_status_lookup: false }, tid);
+      await safeSendText(sock, jid, formatWelcomeMenuMessage(session.preferred_lang || 'mr', tenant), phone, tid);
+      return;
+    }
 
-      // Fast greeting detection ("hi", "hello", "namaskar", "menu", "start")
-      if (/^(hi+|hello+|hey+|namaskar|नमस्कार|menu|start)$/i.test(combinedText)) {
-        session = updateSession(phone, { menu_step: 'MAIN_MENU', awaiting_staff_lookup: false });
-        await safeSendText(sock, jid, formatWelcomeMenuMessage(langNow), phone);
+    // Follow-up Customer Track Status mode: customer replied after Option 2 with 10-digit mobile / Receipt No / Token No
+    if (!staffSender && session.awaiting_status_lookup && mediaItems.length === 0) {
+      session = updateSession(phone, { awaiting_status_lookup: false, menu_step: 'NONE' }, tid);
+      const langNow = session.preferred_lang || 'mr';
+      if (/^(cancel|exit|reset|band kara|नको)$/i.test(combinedText)) {
+        await safeSendText(
+          sock,
+          jid,
+          langNow === 'en'
+            ? '✅ Status lookup closed. Send *Hi* anytime for the main menu.'
+            : '✅ स्टेटस तपासणी बंद केली आहे. मुख्य मेनूसाठी *Hi* पाठवा.',
+          phone,
+          tid
+        );
         return;
       }
 
-      // Main Menu (1, 2, 3)
-      if (session.menu_step === 'MAIN_MENU' && /^[123]$/.test(combinedText)) {
+      const orders = await lookupOrderStatus(combinedText, tid);
+      if (orders && orders.length > 0) {
+        await safeSendText(
+          sock,
+          jid,
+          formatOrderStatusReply(orders, langNow, combinedText, false, tenant),
+          phone,
+          tid
+        );
+        return;
+      }
+
+      const phones = tenant?.office_phones || '8605192561 / 9075192561';
+      await safeSendText(
+        sock,
+        jid,
+        `❌ या नंबरवर किंवा पावती क्रमांकावर कोणतीही नोंद आढळली नाही. कृपया योग्य १०-अंकी मोबाईल नंबर तपासा किंवा आमच्या ऑफिसशी संपर्क साधा: 📞 *${phones}*`,
+        phone,
+        tid
+      );
+      return;
+    }
+
+    // Fast deterministic 3-Option Main Menu & Dynamic Top-9 Service Menu navigation when IDLE
+    if ((session.state === 'IDLE' || !session.service_id) && mediaItems.length === 0) {
+      const langNow = session.preferred_lang || 'mr';
+
+      // Main Menu (1, 2, 3) — works even on first message when menu_step is 'NONE'
+      if ((session.menu_step === 'MAIN_MENU' || session.menu_step === 'NONE') && /^[123]$/.test(combinedText)) {
         if (combinedText === '1') {
-          const menuServices = getMenuServices();
-          session = updateSession(phone, {
-            menu_step: 'SERVICE_MENU',
-            menu_service_keys: menuServices.map((s) => s.service_key)
-          });
-          await safeSendText(sock, jid, formatServiceMenuMessage(menuServices, langNow), phone);
+          const menuServices = getMenuServices(tid);
+          session = updateSession(
+            phone,
+            {
+              menu_step: 'SERVICE_MENU',
+              menu_service_keys: menuServices.map((s) => s.service_key)
+            },
+            tid
+          );
+          await safeSendText(sock, jid, formatServiceMenuMessage(menuServices, langNow), phone, tid);
           return;
         }
         if (combinedText === '2') {
-          session = updateSession(phone, { menu_step: 'NONE' });
           if (staffSender) {
-            session = updateSession(phone, { awaiting_staff_lookup: true });
-            await safeSendText(sock, jid, formatOrderStatusReply([], langNow, null, true), phone);
+            session = updateSession(phone, { menu_step: 'NONE', awaiting_staff_lookup: true }, tid);
+            await safeSendText(sock, jid, formatOrderStatusReply([], langNow, null, true, tenant), phone, tid);
             return;
           }
-          const orders = await getOrdersByPhoneOrQuery('', phone);
-          await safeSendText(sock, jid, formatOrderStatusReply(orders, langNow, null, false), phone);
+          const orders = await getOrdersByPhoneOrQuery('', phone, tid);
+          if (orders && orders.length > 0) {
+            session = updateSession(phone, { menu_step: 'NONE', awaiting_status_lookup: true }, tid);
+            await safeSendText(sock, jid, formatOrderStatusReply(orders, langNow, null, false, tenant), phone, tid);
+            return;
+          }
+          session = updateSession(phone, { menu_step: 'NONE', awaiting_status_lookup: true }, tid);
+          await safeSendText(sock, jid, formatOrderStatusReply([], langNow, null, false, tenant), phone, tid);
           return;
         }
         if (combinedText === '3') {
-          session = updateSession(phone, { menu_step: 'NONE' });
-          await safeSendText(sock, jid, formatOtherWorkEscalationMessage(langNow), phone);
+          session = updateSession(phone, { menu_step: 'NONE' }, tid);
+          await safeSendText(sock, jid, formatOtherWorkEscalationMessage(langNow, tenant), phone, tid);
           return;
         }
       }
@@ -1155,7 +1451,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
       // Dynamic Service Menu (1..N selected services, N+1 Other Service)
       if (session.menu_step === 'SERVICE_MENU' && /^\d{1,2}$/.test(combinedText)) {
         const choice = Number(combinedText);
-        const liveMenu = getMenuServices();
+        const liveMenu = getMenuServices(tid);
         const shownKeys =
           Array.isArray(session.menu_service_keys) && session.menu_service_keys.length > 0
             ? session.menu_service_keys
@@ -1164,48 +1460,60 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
 
         if (choice >= 1 && choice <= shownKeys.length) {
           const pickedKey = shownKeys[choice - 1];
-          const picked = getServiceById(pickedKey);
+          const picked = getServiceById(pickedKey, { tenantId: tid });
           if (picked) {
-            session = updateSession(phone, {
-              state: 'SERVICE_SELECTED',
-              menu_step: 'NONE',
-              menu_service_keys: [],
-              service_id: picked.service_key,
-              service_name: picked.name,
-              base_fee: picked.fee,
-              extra_fee: 0,
-              extra_reason: null,
-              service_fee: picked.fee,
-              doc_rules: picked.doc_rules,
-              collected_docs: [],
-              extracted_data: {}
-            });
+            session = updateSession(
+              phone,
+              {
+                state: 'SERVICE_SELECTED',
+                menu_step: 'NONE',
+                menu_service_keys: [],
+                service_id: picked.service_key,
+                service_name: picked.name,
+                base_fee: picked.fee,
+                extra_fee: 0,
+                extra_reason: null,
+                service_fee: picked.fee,
+                doc_rules: picked.doc_rules,
+                collected_docs: [],
+                extracted_data: {}
+              },
+              tid
+            );
             await safeSendText(
               sock,
               jid,
               formatChecklistMessage(picked, session, null, langNow, true),
-              phone
+              phone,
+              tid
             );
             return;
           }
-          // If the chosen service was recently deactivated, show refreshed menu
-          session = updateSession(phone, {
-            menu_step: 'SERVICE_MENU',
-            menu_service_keys: liveMenu.map((s) => s.service_key)
-          });
-          await safeSendText(sock, jid, formatServiceMenuMessage(liveMenu, langNow), phone);
+          session = updateSession(
+            phone,
+            {
+              menu_step: 'SERVICE_MENU',
+              menu_service_keys: liveMenu.map((s) => s.service_key)
+            },
+            tid
+          );
+          await safeSendText(sock, jid, formatServiceMenuMessage(liveMenu, langNow), phone, tid);
           return;
         }
         if (choice === otherNum) {
-          session = updateSession(phone, {
-            menu_step: 'OTHER_SERVICE_PROMPT',
-            menu_service_keys: []
-          });
+          session = updateSession(
+            phone,
+            {
+              menu_step: 'OTHER_SERVICE_PROMPT',
+              menu_service_keys: []
+            },
+            tid
+          );
           const askOther =
             langNow === 'en'
               ? '✍️ Please type the name of the service you need (e.g., Aadhaar Address Change, Food Licence, Passport):'
               : '✍️ कृपया तुम्हाला हव्या असलेल्या सेवेचे नाव टाईप करा (उदा. आधार पत्ता बदल, फूड लायसन्स, पासपोर्ट):';
-          await safeSendText(sock, jid, askOther, phone);
+          await safeSendText(sock, jid, askOther, phone, tid);
           return;
         }
       }
@@ -1225,8 +1533,8 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
           langNow === 'en'
             ? '👍 No problem! We can proceed without the optional document.'
             : '👍 काही हरकत नाही! वैकल्पिक कागदपत्राशिवाय आम्ही प्रक्रिया पुढे नेत आहोत.';
-        await safeSendText(sock, jid, ackMsg, phone);
-        await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName);
+        await safeSendText(sock, jid, ackMsg, phone, tid);
+        await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName, tenant);
         return;
       }
       const ackPrefix =
@@ -1238,44 +1546,57 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         langNow === 'en'
           ? `${ackPrefix}📄 *Still Needed (${session.service_name}):*\n${remainingBody}`
           : `${ackPrefix}📄 *उर्वरित आवश्यक बाबी (${session.service_name}):*\n${remainingBody}`;
-      await safeSendText(sock, jid, stillNeededMsg, phone);
+      await safeSendText(sock, jid, stillNeededMsg, phone, tid);
       return;
     }
 
     try {
-      textAiResult = await processTextEnquiry({ message: combinedText, session, isStaff: staffSender });
+      textAiResult = await runGuardedGeminiCall(sock, tenant, session.preferred_lang || 'mr', (freshTenant) =>
+        processTextEnquiry({
+          message: combinedText,
+          session,
+          isStaff: staffSender,
+          tenant: freshTenant
+        })
+      );
+      tenant = getTenantById(tid) || tenant;
       const lang = textAiResult.detected_language || session.preferred_lang || 'mr';
       const patch = { preferred_lang: lang };
       if (textAiResult.customer_name_if_mentioned) {
         patch.customer_name = textAiResult.customer_name_if_mentioned;
       }
-      session = updateSession(phone, patch);
+      session = updateSession(phone, patch, tid);
 
       if (textAiResult.intent === 'RESET_SESSION') {
-        session = resetSession(phone);
+        session = resetSession(phone, tid);
         if (mediaItems.length === 0) {
-          session = updateSession(phone, { menu_step: 'MAIN_MENU' });
-          await safeSendText(sock, jid, formatWelcomeMenuMessage(lang), phone);
+          session = updateSession(phone, { menu_step: 'MAIN_MENU' }, tid);
+          await safeSendText(sock, jid, formatWelcomeMenuMessage(lang, tenant), phone, tid);
           return;
         }
       }
 
       if (textAiResult.intent === 'SELECT_SERVICE' && textAiResult.selected_service_id) {
-        const service = getServiceById(textAiResult.selected_service_id);
+        const service = getServiceById(textAiResult.selected_service_id, { tenantId: tid });
         if (service) {
-          session = updateSession(phone, {
-            state: 'SERVICE_SELECTED',
-            menu_step: 'NONE',
-            service_id: service.service_key,
-            service_name: service.name,
-            base_fee: service.fee,
-            extra_fee: 0,
-            extra_reason: null,
-            service_fee: service.fee,
-            doc_rules: service.doc_rules,
-            collected_docs: [],
-            extracted_data: {}
-          });
+          session = updateSession(
+            phone,
+            {
+              state: 'SERVICE_SELECTED',
+              menu_step: 'NONE',
+              menu_service_keys: [],
+              service_id: service.service_key,
+              service_name: service.name,
+              base_fee: service.fee,
+              extra_fee: 0,
+              extra_reason: null,
+              service_fee: service.fee,
+              doc_rules: service.doc_rules,
+              collected_docs: [],
+              extracted_data: {}
+            },
+            tid
+          );
         }
       }
 
@@ -1288,7 +1609,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         );
         extractedTextChanged = mergedTf.changed;
         if (mergedTf.changed) {
-          session = updateSession(phone, { extracted_data: mergedTf.extracted_data });
+          session = updateSession(phone, { extracted_data: mergedTf.extracted_data }, tid);
         }
       }
 
@@ -1297,15 +1618,16 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         const prevExtra = Number(session.extra_fee || 0);
         session = applyRentAddon(session);
         if (prevExtra === 0 && mediaItems.length === 0) {
-          const service = getServiceById(session.service_id);
+          const service = getServiceById(session.service_id, { tenantId: tid });
+          const bizName = tenant?.business_name || 'अभिमेक्स मल्टीसर्व्हिसेस';
           const addonHeader =
             lang === 'en'
-              ? `🏠 *Rent / Missing Address Proof Add-on Applied:*\nAbhimex Multiservices will prepare a *Sahamati Patra / Rent Agreement* for *+₹${RENT_ADDON_FEE}*.\n`
-              : `🏠 *भाडेकरार / सहमती पत्र सेवा जोडली आहे:*\nतुमच्याकडे लाईट बिल किंवा पत्त्याचा पुरावा नसल्यामुळे अभिमेक्स मल्टीसर्व्हिसेस *सहमती पत्र / भाडे करार* तयार करून देईल (अतिरिक्त शुल्क *+₹${RENT_ADDON_FEE}*).\n`;
+              ? `🏠 *Rent / Missing Address Proof Add-on Applied:*\n${tenant?.business_name || 'Abhimex Multiservices'} will prepare a *Sahamati Patra / Rent Agreement* for *+₹${RENT_ADDON_FEE}*.\n`
+              : `🏠 *भाडेकरार / सहमती पत्र सेवा जोडली आहे:*\nतुमच्याकडे लाईट बिल किंवा पत्त्याचा पुरावा नसल्यामुळे ${bizName} *सहमती पत्र / भाडे करार* तयार करून देईल (अतिरिक्त शुल्क *+₹${RENT_ADDON_FEE}*).\n`;
           const checklist = service
             ? formatChecklistMessage(service, session, null, lang, false)
             : '';
-          await safeSendText(sock, jid, `${addonHeader}\n${checklist}`.trim(), phone);
+          await safeSendText(sock, jid, `${addonHeader}\n${checklist}`.trim(), phone, tid);
           return;
         }
       }
@@ -1313,7 +1635,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
       // Pure text-only flow (no media in this 3.5s batch)
       if (mediaItems.length === 0) {
         if (session.state === 'AWAITING_PAYMENT' && isAskingForPaymentQr(combinedText, textAiResult)) {
-          await sendPaymentQrPrompt(sock, jid, session);
+          await sendPaymentQrPrompt(sock, jid, session, '', tenant);
           return;
         }
 
@@ -1329,8 +1651,8 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
               lang === 'en'
                 ? '👍 No problem! We can proceed without the optional document.'
                 : '👍 काही हरकत नाही! वैकल्पिक कागदपत्राशिवाय आम्ही प्रक्रिया पुढे नेत आहोत.';
-            await safeSendText(sock, jid, ackMsg, phone);
-            await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName);
+            await safeSendText(sock, jid, ackMsg, phone, tid);
+            await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName, tenant);
             return;
           }
           const ackPrefix =
@@ -1344,7 +1666,8 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
             lang === 'en'
               ? `${ackPrefix}📄 *Still Needed (${session.service_name}):*\n${remainingBody}`
               : `${ackPrefix}📄 *उर्वरित आवश्यक बाबी (${session.service_name}):*\n${remainingBody}`,
-            phone
+            phone,
+            tid
           );
           return;
         }
@@ -1358,11 +1681,11 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         ) {
           const reqAfterText = computeRemainingRequirements(session);
           if (reqAfterText.isComplete) {
-            await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName);
+            await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName, tenant);
             return;
           }
           if (extractedTextChanged) {
-            const service = getServiceById(session.service_id, { includeInactive: true });
+            const service = getServiceById(session.service_id, { includeInactive: true, tenantId: tid });
             const remainingBody = formatRequirementLines(reqAfterText, lang, false);
             const feeText = formatFeeSummary(session, lang);
             const duration = service?.duration || '7-10 working days';
@@ -1372,63 +1695,67 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
               lang === 'en'
                 ? `✅ Details saved!\n\n📄 *Still Needed (${session.service_name} — ${feeText}, ${duration}):*\n${remainingBody}`
                 : `✅ माहिती नोंदवली आहे!\n\n📄 *उर्वरित आवश्यक बाबी (${session.service_name} — ${feeText}, ${duration}):*\n${remainingBody}`,
-              phone
+              phone,
+              tid
             );
             return;
           }
         }
 
         if (textAiResult.intent === 'UNLISTED_SERVICE' || (session.menu_step === 'OTHER_SERVICE_PROMPT' && textAiResult.intent !== 'SELECT_SERVICE' && textAiResult.intent !== 'CHECK_STATUS')) {
-          session = updateSession(phone, { menu_step: 'NONE' });
-          await safeSendText(sock, jid, formatUnlistedServiceMessage(lang), phone);
+          session = updateSession(phone, { menu_step: 'NONE' }, tid);
+          await safeSendText(sock, jid, formatUnlistedServiceMessage(lang, tenant), phone, tid);
           return;
         }
 
         if (textAiResult.intent === 'CHECK_STATUS') {
-          session = updateSession(phone, { menu_step: 'NONE' });
+          session = updateSession(phone, { menu_step: 'NONE' }, tid);
           const explicitQuery = textAiResult.lookup_query ? String(textAiResult.lookup_query).trim() : '';
 
           if (staffSender) {
             if (!explicitQuery) {
-              session = updateSession(phone, { awaiting_staff_lookup: true });
-              await safeSendText(sock, jid, formatOrderStatusReply([], lang, null, true), phone);
+              session = updateSession(phone, { awaiting_staff_lookup: true }, tid);
+              await safeSendText(sock, jid, formatOrderStatusReply([], lang, null, true, tenant), phone, tid);
               return;
             }
-            session = updateSession(phone, { awaiting_staff_lookup: false });
-            const orders = await getOrdersByPhoneOrQuery(explicitQuery, null);
+            session = updateSession(phone, { awaiting_staff_lookup: false }, tid);
+            const orders = await getOrdersByPhoneOrQuery(explicitQuery, null, tid);
             await safeSendText(
               sock,
               jid,
-              formatOrderStatusReply(orders, lang, explicitQuery, true),
-              phone
+              formatOrderStatusReply(orders, lang, explicitQuery, true, tenant),
+              phone,
+              tid
             );
             return;
           }
 
-          const orders = await getOrdersByPhoneOrQuery(explicitQuery, explicitQuery ? null : phone);
+          const orders = await getOrdersByPhoneOrQuery(explicitQuery, explicitQuery ? null : phone, tid);
           await safeSendText(
             sock,
             jid,
-            formatOrderStatusReply(orders, lang, explicitQuery || null, false),
-            phone
+            formatOrderStatusReply(orders, lang, explicitQuery || null, false, tenant),
+            phone,
+            tid
           );
           return;
         }
 
         if (textAiResult.intent === 'GREETING_OR_INFO' && session.state === 'IDLE') {
-          session = updateSession(phone, { menu_step: 'MAIN_MENU' });
-          await safeSendText(sock, jid, formatWelcomeMenuMessage(lang), phone);
+          session = updateSession(phone, { menu_step: 'MAIN_MENU' }, tid);
+          await safeSendText(sock, jid, formatWelcomeMenuMessage(lang, tenant), phone, tid);
           return;
         }
 
         if (textAiResult.intent === 'SELECT_SERVICE' && session.service_id) {
-          const service = getServiceById(session.service_id);
+          const service = getServiceById(session.service_id, { tenantId: tid });
           if (service) {
             await safeSendText(
               sock,
               jid,
               formatChecklistMessage(service, session, null, lang, true),
-              phone
+              phone,
+              tid
             );
             return;
           }
@@ -1436,29 +1763,61 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
 
         if (textAiResult.intent === 'STATUS_CHECK' && session.service_id) {
           if (session.state === 'AWAITING_PAYMENT') {
-            await sendPaymentQrPrompt(sock, jid, session);
+            await sendPaymentQrPrompt(sock, jid, session, '', tenant);
             return;
           }
-          const service = getServiceById(session.service_id);
+          const service = getServiceById(session.service_id, { tenantId: tid });
           const reqState = computeRemainingRequirements(session);
           if (service && !reqState.isComplete) {
             await safeSendText(
               sock,
               jid,
               formatChecklistMessage(service, session, null, lang, false),
-              phone
+              phone,
+              tid
             );
             return;
           }
         }
 
-        await safeSendText(sock, jid, textAiResult.reply_message, phone);
+        await safeSendText(sock, jid, textAiResult.reply_message, phone, tid);
         return;
       }
     } catch (err) {
-      console.error(`[AI] Text processing error for ${phone}:`, err.message);
-      if (mediaItems.length === 0) {
-        await safeSendText(sock, jid, buildApiErrorReply(err, session.preferred_lang), phone);
+      console.error(`[AI][${tid}] Text processing error for ${phone}:`, err.message);
+      if (!err?.isTenantLocked && !err?.isMonthlyLimitReached && mediaItems.length === 0) {
+        const matchedSvc = matchServiceLocally(combinedText, getAllActiveServices(tid));
+        if (matchedSvc) {
+          session = updateSession(
+            phone,
+            {
+              state: 'SERVICE_SELECTED',
+              menu_step: 'NONE',
+              menu_service_keys: [],
+              service_id: matchedSvc.service_key,
+              service_name: matchedSvc.name,
+              base_fee: matchedSvc.fee,
+              extra_fee: 0,
+              extra_reason: null,
+              service_fee: matchedSvc.fee,
+              doc_rules: matchedSvc.doc_rules,
+              collected_docs: [],
+              extracted_data: {}
+            },
+            tid
+          );
+          await safeSendText(
+            sock,
+            jid,
+            formatChecklistMessage(matchedSvc, session, null, session.preferred_lang || 'mr', true),
+            phone,
+            tid
+          );
+          return;
+        }
+      }
+      if (mediaItems.length === 0 || err?.isMonthlyLimitReached || err?.isTenantLocked) {
+        await safeSendText(sock, jid, buildApiErrorReply(err, session.preferred_lang, tenant), phone, tid);
         return;
       }
     }
@@ -1470,7 +1829,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
       session.preferred_lang === 'en'
         ? '🙏 Please send text messages or clear *Document Photos / PDFs* (voice notes, videos, and stickers cannot be processed).'
         : '🙏 कृपया फक्त टेक्स्ट मेसेज किंवा स्पष्ट *कागदपत्रांचे फोटो / PDF* पाठवा (ऑडिओ, व्हिडिओ किंवा स्टिकर्स तपासता येत नाहीत).';
-    await safeSendText(sock, jid, msg, phone);
+    await safeSendText(sock, jid, msg, phone, tid);
     return;
   }
 
@@ -1480,16 +1839,20 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
 
   // Step 2: If still IDLE (no service selected yet), send ONE structured dynamic menu reply
   if (session.state === 'IDLE' || !session.service_id) {
-    const menuServices = getMenuServices();
-    session = updateSession(phone, {
-      menu_step: 'SERVICE_MENU',
-      menu_service_keys: menuServices.map((s) => s.service_key)
-    });
+    const menuServices = getMenuServices(tid);
+    session = updateSession(
+      phone,
+      {
+        menu_step: 'SERVICE_MENU',
+        menu_service_keys: menuServices.map((s) => s.service_key)
+      },
+      tid
+    );
     const intro =
       lang === 'en'
         ? 'Before sending documents, please reply with the number or name of the service you need:'
         : 'कागदपत्रे पाठवण्यापूर्वी कृपया तुम्हाला कोणती सेवा हवी आहे त्याचा क्रमांक किंवा नाव पाठवा:';
-    await safeSendText(sock, jid, formatServiceMenuMessage(menuServices, lang, intro), phone);
+    await safeSendText(sock, jid, formatServiceMenuMessage(menuServices, lang, intro), phone, tid);
     return;
   }
 
@@ -1497,7 +1860,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
   if (session.state === 'AWAITING_PAYMENT') {
     const rejections = [];
     for (const item of mediaItems) {
-      const saved = await downloadAndSaveMedia(sock, phone, item, session.state);
+      const saved = await downloadAndSaveMedia(sock, phone, item, session.state, runtime);
       if (!saved.ok) {
         rejections.push(
           lang === 'en'
@@ -1507,31 +1870,31 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         continue;
       }
       try {
-        const res = await processPaymentReceiptFile(sock, jid, phone, session, saved, pushName);
+        const res = await processPaymentReceiptFile(sock, jid, phone, session, saved, pushName, tenant);
         if (res.ok) return; // Receipt verified & order confirmed!
         rejections.push(res.message);
       } catch (err) {
-        console.error(`[AI] Payment verification error for ${phone}:`, err.message);
-        await safeSendText(sock, jid, buildApiErrorReply(err, lang), phone);
+        console.error(`[AI][${tid}] Payment verification error for ${phone}:`, err.message);
+        await safeSendText(sock, jid, buildApiErrorReply(err, lang, tenant), phone, tid);
         return;
       }
     }
 
     if (rejections.length > 0) {
-      await sendPaymentQrPrompt(sock, jid, session, rejections[rejections.length - 1]);
+      await sendPaymentQrPrompt(sock, jid, session, rejections[rejections.length - 1], tenant);
     }
     return;
   }
 
   // Step 4: Document collection batch (process all uploaded images/PDFs in this 3.5s burst, send ONE consolidated reply)
-  const service = getServiceById(session.service_id, { includeInactive: true });
+  const service = getServiceById(session.service_id, { includeInactive: true, tenantId: tid });
   const acceptedSummary = [];
   const rejectedSummary = [];
   let earlyPaymentFlag = false;
   let apiErrorOccurred = null;
 
   for (const item of mediaItems) {
-    const saved = await downloadAndSaveMedia(sock, phone, item, session.state);
+    const saved = await downloadAndSaveMedia(sock, phone, item, session.state, runtime);
     if (!saved.ok) {
       rejectedSummary.push(
         lang === 'en'
@@ -1546,13 +1909,17 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
     if (remainingDocs.length === 0) break;
 
     try {
-      const docResult = await verifyUploadedDocument({
-        filePath: saved.filePath,
-        mimeType: saved.normalizedMime,
-        caption: saved.caption,
-        session,
-        remainingDocs
-      });
+      const docResult = await runGuardedGeminiCall(sock, tenant, lang, (freshTenant) =>
+        verifyUploadedDocument({
+          filePath: saved.filePath,
+          mimeType: saved.normalizedMime,
+          caption: saved.caption,
+          session,
+          remainingDocs,
+          tenant: freshTenant
+        })
+      );
+      tenant = getTenantById(tid) || tenant;
 
       let finalFileName = saved.fileName;
       let finalFilePath = saved.filePath;
@@ -1569,6 +1936,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
       if (docResult.is_payment_screenshot) {
         earlyPaymentFlag = true;
         addCollectedDocument({
+          tenant_id: tid,
           phone,
           service_id: session.service_id,
           doc_key: null,
@@ -1586,6 +1954,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
 
       if (!docResult.is_clear) {
         addCollectedDocument({
+          tenant_id: tid,
           phone,
           service_id: session.service_id,
           doc_key: null,
@@ -1609,6 +1978,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
       const validKey = remainingDocs.find((d) => d.key === docResult.matched_doc_key)?.key || null;
       if (!validKey) {
         addCollectedDocument({
+          tenant_id: tid,
           phone,
           service_id: session.service_id,
           doc_key: null,
@@ -1631,6 +2001,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
 
       // Accepted & verified!
       addCollectedDocument({
+        tenant_id: tid,
         phone,
         service_id: session.service_id,
         doc_key: validKey,
@@ -1668,23 +2039,27 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
         extracted_data: updatedExtracted
       });
 
-      session = updateSession(phone, {
-        state: nextReqState.isComplete ? 'AWAITING_PAYMENT' : 'COLLECTING_DOCS',
-        customer_name: updatedExtracted.full_name || session.customer_name || pushName,
-        collected_docs: updatedCollected,
-        extracted_data: updatedExtracted
-      });
+      session = updateSession(
+        phone,
+        {
+          state: nextReqState.isComplete ? 'AWAITING_PAYMENT' : 'COLLECTING_DOCS',
+          customer_name: updatedExtracted.full_name || session.customer_name || pushName,
+          collected_docs: updatedCollected,
+          extracted_data: updatedExtracted
+        },
+        tid
+      );
 
       acceptedSummary.push(lang === 'en' ? matchedReq?.label : matchedReq?.label_mr || matchedReq?.label);
     } catch (err) {
-      console.error(`[AI] Document verification error for ${phone}:`, err.message);
+      console.error(`[AI][${tid}] Document verification error for ${phone}:`, err.message);
       apiErrorOccurred = err;
       break;
     }
   }
 
   if (apiErrorOccurred && acceptedSummary.length === 0 && rejectedSummary.length === 0) {
-    await safeSendText(sock, jid, buildApiErrorReply(apiErrorOccurred, lang), phone);
+    await safeSendText(sock, jid, buildApiErrorReply(apiErrorOccurred, lang, tenant), phone, tid);
     return;
   }
 
@@ -1692,7 +2067,7 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
 
   // Two-Step Sequential Document Verification & Payment QR Dispatch
   if (finalReq.isComplete) {
-    await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName);
+    await triggerTwoStepVerificationAndQr(sock, jid, phone, session, pushName, tenant);
     return;
   }
 
@@ -1730,10 +2105,10 @@ export async function processCustomerBatch(sock, jid, phone, items, pushName) {
       : `📄 *उर्वरित आवश्यक कागदपत्रे (${session.service_name} — ${feeText}, ${duration}):*\n${remainingBody}`
   );
 
-  await safeSendText(sock, jid, parts.join('\n\n'), phone);
+  await safeSendText(sock, jid, parts.join('\n\n'), phone, tid);
 }
 
-function bufferIncomingMessage(sock, envelope) {
+function bufferIncomingMessage(sock, envelope, runtime) {
   const remoteJid = envelope?.key?.remoteJid;
   if (!remoteJid) return;
   if (envelope.key.fromMe) return;
@@ -1759,10 +2134,10 @@ function bufferIncomingMessage(sock, envelope) {
 
   if (!hasMedia && !text && !isUnsupportedMedia) return;
 
-  let batch = pendingBatches.get(phone);
+  let batch = runtime.pendingBatches.get(phone);
   if (!batch) {
     batch = { jid: remoteJid, pushName, items: [], timer: null };
-    pendingBatches.set(phone, batch);
+    runtime.pendingBatches.set(phone, batch);
   } else {
     clearTimeout(batch.timer);
     batch.jid = remoteJid;
@@ -1772,14 +2147,14 @@ function bufferIncomingMessage(sock, envelope) {
   batch.items.push({ envelope, unwrapped, hasMedia, text, isUnsupportedMedia });
 
   batch.timer = setTimeout(() => {
-    const flushed = pendingBatches.get(phone);
-    pendingBatches.delete(phone);
+    const flushed = runtime.pendingBatches.get(phone);
+    runtime.pendingBatches.delete(phone);
     if (!flushed) return;
 
-    enqueueForCustomer(phone, async () => {
-      await processCustomerBatch(sock, flushed.jid, phone, flushed.items, flushed.pushName);
+    enqueueForCustomer(runtime, phone, async () => {
+      await processCustomerBatch(sock, flushed.jid, phone, flushed.items, flushed.pushName, runtime.tenantId);
     }).catch((err) => {
-      console.error(`[WA] Batch processing error for ${phone}:`, err);
+      console.error(`[WA][${runtime.tenantId}] Batch processing error for ${phone}:`, err);
     });
   }, DEBOUNCE_MS);
 }
@@ -1797,47 +2172,70 @@ function formatPairingCode(code) {
   return clean.match(/.{1,4}/g)?.join('-') || clean;
 }
 
+function migrateLegacyAuthIfNeeded(tenantId, targetAuthDir) {
+  if (tenantId !== DEFAULT_TENANT_ID) return;
+  const targetCreds = path.join(targetAuthDir, 'creds.json');
+  if (fs.existsSync(targetCreds)) return;
+
+  const candidates = [
+    path.resolve('./auth_info_baileys'),
+    path.resolve(process.env.AUTH_DIR || './auth_info')
+  ];
+  for (const legacyDir of candidates) {
+    if (fs.existsSync(path.join(legacyDir, 'creds.json'))) {
+      fs.mkdirSync(targetAuthDir, { recursive: true });
+      fs.cpSync(legacyDir, targetAuthDir, { recursive: true, force: false });
+      console.log(`[WA][${tenantId}] Migrated legacy WhatsApp session from ${legacyDir} to ${targetAuthDir}`);
+      break;
+    }
+  }
+}
+
 /**
- * Requests an 8-character WhatsApp Pairing Code for the given phone number.
- * Starts/resets an unregistered socket automatically if logged out or disconnected.
+ * Requests an 8-character WhatsApp Pairing Code for the given tenant & phone number.
  */
-export async function requestPairingCode(phoneNumber) {
+export async function requestPairingCode(phoneNumber, tenantId = DEFAULT_TENANT_ID) {
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const runtime = getTenantRuntime(tid);
   const cleanDigits = normalizePairingDigits(phoneNumber);
   if (cleanDigits.length < 11 || cleanDigits.length > 15) {
     throw new Error('Please enter a valid 10-digit Indian mobile number or international digits (e.g. 918605192561).');
   }
 
-  if (botState.status === 'connected') {
+  if (runtime.botState.status === 'connected') {
     throw new Error('WhatsApp is already connected. Logout first before pairing a new device.');
   }
 
-  pendingPairingPhone = cleanDigits;
+  runtime.pendingPairingPhone = cleanDigits;
 
-  if (!activeSock || botState.status === 'logged_out' || botState.status === 'disconnected') {
-    await logoutAndResetWhatsApp({ skipLogoutCall: true });
+  if (!runtime.sock || runtime.botState.status === 'logged_out' || runtime.botState.status === 'disconnected') {
+    await logoutAndResetWhatsApp({ tenantId: tid, skipLogoutCall: true });
   }
 
-  // Wait up to 10s for socket to initialize & reach unregistered QR-ready state
   for (let i = 0; i < 40; i++) {
-    if (botState.status === 'connected') {
+    if (runtime.botState.status === 'connected') {
       throw new Error('WhatsApp connected while waiting for pairing code.');
     }
-    if (botState.pairingCode && pendingPairingPhone === cleanDigits) {
-      return { pairingCode: botState.pairingCode, phone: cleanDigits };
+    if (runtime.botState.pairingCode && runtime.pendingPairingPhone === cleanDigits) {
+      return { pairingCode: runtime.botState.pairingCode, phone: cleanDigits };
     }
-    if (activeSock && !activeSock.authState?.creds?.registered && (botState.qrDataUrl || botState.status === 'qr_ready')) {
+    if (
+      runtime.sock &&
+      !runtime.sock.authState?.creds?.registered &&
+      (runtime.botState.qrDataUrl || runtime.botState.status === 'qr_ready')
+    ) {
       try {
-        const code = await activeSock.requestPairingCode(cleanDigits);
+        const code = await runtime.sock.requestPairingCode(cleanDigits);
         const formatted = formatPairingCode(code);
-        setBotState({
+        setBotState(runtime, {
           status: 'pairing_ready',
           pairingCode: formatted,
           lastError: null
         });
-        console.log(`\n[WA] Pairing Code for +${cleanDigits}: ${formatted}\n`);
+        console.log(`\n[WA][${tid}] Pairing Code for +${cleanDigits}: ${formatted}\n`);
         return { pairingCode: formatted, phone: cleanDigits };
       } catch (err) {
-        console.error('[WA] requestPairingCode error:', err.message);
+        console.error(`[WA][${tid}] requestPairingCode error:`, err.message);
         throw new Error(`Failed to generate pairing code: ${err.message}`);
       }
     }
@@ -1848,29 +2246,70 @@ export async function requestPairingCode(phoneNumber) {
 }
 
 /**
- * Properly logs out the Baileys socket, clears auth_info safely, and starts a fresh QR/pairing session.
+ * Stops a tenant's active Baileys socket cleanly without deleting credentials.
  */
-export async function logoutAndResetWhatsApp({ skipLogoutCall = false } = {}) {
-  currentSocketGen += 1;
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
+export async function stopWhatsAppBot(tenantId = DEFAULT_TENANT_ID) {
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const runtime = getTenantRuntime(tid);
+  runtime.currentSocketGen += 1;
+  if (runtime.reconnectTimer) {
+    clearTimeout(runtime.reconnectTimer);
+    runtime.reconnectTimer = null;
   }
-  reconnectAttempts = 0;
-  pairingRequested = false;
+  const sockToClose = runtime.sock;
+  runtime.sock = null;
+  if (sockToClose) {
+    try {
+      sockToClose.end?.(undefined);
+    } catch {
+      // ignore close errors
+    }
+    try {
+      sockToClose.ws?.close?.();
+    } catch {
+      // ignore ws errors
+    }
+  }
+  setBotState(runtime, {
+    status: 'disconnected',
+    connectedPhone: null,
+    connectedName: null
+  });
+  return getWhatsAppStatus(tid);
+}
 
-  const sockToClose = activeSock;
-  activeSock = null;
+/**
+ * Properly logs out a tenant's Baileys socket, clears its auth directory safely, and starts a fresh QR/pairing session.
+ */
+export async function logoutAndResetWhatsApp(optionsOrTenantId = {}) {
+  const opts =
+    typeof optionsOrTenantId === 'string'
+      ? { tenantId: optionsOrTenantId }
+      : optionsOrTenantId || {};
+  const tid = String(opts.tenantId || DEFAULT_TENANT_ID);
+  const skipLogoutCall = Boolean(opts.skipLogoutCall);
+  const runtime = getTenantRuntime(tid);
+
+  runtime.currentSocketGen += 1;
+  if (runtime.reconnectTimer) {
+    clearTimeout(runtime.reconnectTimer);
+    runtime.reconnectTimer = null;
+  }
+  runtime.reconnectAttempts = 0;
+  runtime.pairingRequested = false;
+
+  const sockToClose = runtime.sock;
+  runtime.sock = null;
 
   if (sockToClose) {
-    if (!skipLogoutCall && botState.status === 'connected') {
+    if (!skipLogoutCall && runtime.botState.status === 'connected') {
       try {
         await Promise.race([
           sockToClose.logout(),
           new Promise((resolve) => setTimeout(resolve, 3000))
         ]);
       } catch (err) {
-        console.warn('[WA] Logout warning (continuing reset):', err.message);
+        console.warn(`[WA][${tid}] Logout warning (continuing reset):`, err.message);
       }
     }
     try {
@@ -1886,13 +2325,13 @@ export async function logoutAndResetWhatsApp({ skipLogoutCall = false } = {}) {
   }
 
   try {
-    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    fs.rmSync(runtime.authDir, { recursive: true, force: true });
   } catch (err) {
-    console.warn('[WA] Auth dir cleanup warning:', err.message);
+    console.warn(`[WA][${tid}] Auth dir cleanup warning:`, err.message);
   }
-  fs.mkdirSync(AUTH_DIR, { recursive: true });
+  fs.mkdirSync(runtime.authDir, { recursive: true });
 
-  setBotState({
+  setBotState(runtime, {
     status: process.env.SKIP_WA_BOT === 'true' ? 'disconnected' : 'connecting',
     connectedPhone: null,
     connectedName: null,
@@ -1902,34 +2341,41 @@ export async function logoutAndResetWhatsApp({ skipLogoutCall = false } = {}) {
   });
 
   if (process.env.SKIP_WA_BOT !== 'true') {
-    startWhatsAppBot().catch((err) => {
-      console.error('[WA] Restart after reset failed:', err.message);
-      setBotState({ status: 'disconnected', lastError: err.message });
+    startWhatsAppBot(tid).catch((err) => {
+      console.error(`[WA][${tid}] Restart after reset failed:`, err.message);
+      setBotState(runtime, { status: 'disconnected', lastError: err.message });
     });
   }
 
-  return getWhatsAppStatus();
+  return getWhatsAppStatus(tid);
 }
 
 let nightlySchedulerTimer = null;
 
 /**
- * Generates today's Excel (.xlsx) report and dispatches it to OWNER_PHONE over WhatsApp.
+ * Generates today's Excel (.xlsx) report for a tenant and dispatches it to tenant.owner_phone over WhatsApp.
  */
-export async function sendDailyReportToOwner(dateStr = getTodayIstDate(), sockOverride = null) {
-  const sock = sockOverride || activeSock;
+export async function sendDailyReportToOwner(
+  dateStr = getTodayIstDate(),
+  sockOverride = null,
+  tenantId = DEFAULT_TENANT_ID
+) {
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const runtime = getTenantRuntime(tid);
+  const sock = sockOverride || runtime.sock;
   if (!sock) {
     return { sent: false, reason: 'WhatsApp socket is not active' };
   }
-  const ownerPhone = sanitizePhone(process.env.OWNER_PHONE || '918605192561');
+  const tenant = getTenantById(tid);
+  const ownerPhone = sanitizePhone(tenant?.owner_phone || process.env.OWNER_PHONE || '918605192561');
   if (!ownerPhone) {
-    return { sent: false, reason: 'OWNER_PHONE not configured' };
+    return { sent: false, reason: 'Owner phone not configured' };
   }
 
-  const report = generateDailyOrdersExcel(dateStr);
+  const report = generateDailyOrdersExcel(dateStr, tid);
   const ownerJid = `${ownerPhone}@s.whatsapp.net`;
   const caption =
-    `📊 *Abhimex WhatsApp Bot — आजचा दैनिक अहवाल (${report.dateStr})*\n` +
+    `📊 *${tenant?.business_name || 'Abhimex'} — आजचा दैनिक अहवाल (${report.dateStr})*\n` +
     `• एकूण ऑर्डर्स: ${report.totalOrders}\n` +
     `• एकूण जमा रक्कम: ₹${report.totalPaid}`;
 
@@ -1941,8 +2387,8 @@ export async function sendDailyReportToOwner(dateStr = getTodayIstDate(), sockOv
     caption
   });
 
-  logMessage(ownerPhone, 'out', 'document', `[DAILY_REPORT] ${report.fileName}`);
-  setBotMeta('last_daily_report_date', report.dateStr);
+  logMessage(ownerPhone, 'out', 'document', `[DAILY_REPORT] ${report.fileName}`, tid);
+  setBotMeta('last_daily_report_date', report.dateStr, tid);
   return { sent: true, report };
 }
 
@@ -1959,22 +2405,32 @@ function getCurrentIstHourMinute() {
 }
 
 /**
- * Starts the 8:30 PM (20:30 IST) daily report scheduler (idempotent across reconnects).
+ * Starts the 8:30 PM (20:30 IST) daily report scheduler across all connected tenants.
  */
 export function startNightlyReportScheduler() {
   if (nightlySchedulerTimer) return;
   nightlySchedulerTimer = setInterval(async () => {
     try {
-      if (!activeSock || botState.status !== 'connected') return;
       const { hour, minute } = getCurrentIstHourMinute();
       if (hour < 20 || (hour === 20 && minute < 30)) return;
 
       const todayIst = getTodayIstDate();
-      if (getBotMeta('last_daily_report_date') === todayIst) return;
+      const tenants = listTenants();
+      for (const tenant of tenants) {
+        try {
+          const runtime = getTenantRuntime(tenant.id);
+          if (!runtime.sock || runtime.botState.status !== 'connected') continue;
+          if (getBotMeta('last_daily_report_date', tenant.id) === todayIst) continue;
 
-      const res = await sendDailyReportToOwner(todayIst);
-      if (res.sent) {
-        console.log(`[Scheduler] Sent nightly Excel report (${res.report.fileName}) to OWNER_PHONE.`);
+          const res = await sendDailyReportToOwner(todayIst, runtime.sock, tenant.id);
+          if (res.sent) {
+            console.log(
+              `[Scheduler][${tenant.id}] Sent nightly Excel report (${res.report.fileName}) to ${tenant.owner_phone}.`
+            );
+          }
+        } catch (tenantErr) {
+          console.error(`[Scheduler][${tenant.id}] Report error:`, tenantErr.message);
+        }
       }
     } catch (err) {
       console.error('[Scheduler] Nightly Excel report error:', err.message);
@@ -1983,28 +2439,36 @@ export function startNightlyReportScheduler() {
 }
 
 /**
- * Starts the Baileys WhatsApp connection with persistent auth_info, QR/Pairing support,
- * and automatic reconnection.
+ * Starts a Baileys WhatsApp connection for the given tenantId with persistent isolated auth_sessions/<tenantId>.
  */
-export async function startWhatsAppBot() {
+export async function startWhatsAppBot(tenantId = DEFAULT_TENANT_ID) {
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const runtime = getTenantRuntime(tid);
+  // Immediately load fresh tenant record and active services from SQLite
+  runtime.tenant = checkAndRolloverTenantUsage(tid);
+  runtime.services = getServices({ includeInactive: false, tenantId: tid });
   startNightlyReportScheduler();
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
+
+  if (runtime.reconnectTimer) {
+    clearTimeout(runtime.reconnectTimer);
+    runtime.reconnectTimer = null;
   }
 
-  const gen = ++currentSocketGen;
+  const gen = ++runtime.currentSocketGen;
 
-  fs.mkdirSync(AUTH_DIR, { recursive: true });
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-  await ensurePaymentQr();
+  migrateLegacyAuthIfNeeded(tid, runtime.authDir);
+  fs.mkdirSync(runtime.authDir, { recursive: true });
+  fs.mkdirSync(runtime.uploadsDir, { recursive: true });
+  if (tid === DEFAULT_TENANT_ID) {
+    await ensurePaymentQr();
+  }
 
-  setBotState({ status: 'connecting', lastError: null });
+  setBotState(runtime, { status: 'connecting', lastError: null });
 
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { state, saveCreds } = await useMultiFileAuthState(runtime.authDir);
   const { version } = await fetchLatestBaileysVersion();
 
-  if (gen !== currentSocketGen) return null;
+  if (gen !== runtime.currentSocketGen) return null;
 
   const sock = makeWASocket({
     version,
@@ -2018,16 +2482,18 @@ export async function startWhatsAppBot() {
     markOnlineOnConnect: false
   });
 
-  activeSock = sock;
-  pairingRequested = false;
+  runtime.sock = sock;
+  runtime.pairingRequested = false;
 
   sock.ev.on('creds.update', saveCreds);
 
   sock.ev.on('connection.update', async (update) => {
-    if (gen !== currentSocketGen) return;
+    if (gen !== runtime.currentSocketGen) return;
 
     const { connection, lastDisconnect, qr } = update;
-    const pairingPhone = pendingPairingPhone || normalizePairingDigits(process.env.PAIRING_PHONE || '');
+    const pairingPhone =
+      runtime.pendingPairingPhone ||
+      (tid === DEFAULT_TENANT_ID ? normalizePairingDigits(process.env.PAIRING_PHONE || '') : '');
 
     if (qr) {
       let dataUrl = null;
@@ -2037,30 +2503,30 @@ export async function startWhatsAppBot() {
         dataUrl = null;
       }
 
-      if (pairingPhone && !state.creds.registered && !pairingRequested) {
-        pairingRequested = true;
+      if (pairingPhone && !state.creds.registered && !runtime.pairingRequested) {
+        runtime.pairingRequested = true;
         try {
           const code = await sock.requestPairingCode(pairingPhone);
           const formatted = formatPairingCode(code);
-          setBotState({
+          setBotState(runtime, {
             status: 'pairing_ready',
             pairingCode: formatted,
             qrDataUrl: dataUrl,
             lastError: null
           });
-          console.log(`\n[WA] Pairing Code for +${pairingPhone}: ${formatted}`);
+          console.log(`\n[WA][${tid}] Pairing Code for +${pairingPhone}: ${formatted}`);
           console.log('[WA] Enter this code on your phone: WhatsApp -> Linked Devices -> Link with phone number.\n');
         } catch (err) {
-          console.error('[WA] Pairing code request failed, falling back to QR:', err.message);
-          setBotState({ status: 'qr_ready', qrDataUrl: dataUrl });
+          console.error(`[WA][${tid}] Pairing code request failed, falling back to QR:`, err.message);
+          setBotState(runtime, { status: 'qr_ready', qrDataUrl: dataUrl });
         }
       } else {
-        if (!pairingPhone) {
-          console.log('\n[WA] Scan this QR code with WhatsApp (Linked Devices):');
+        if (!pairingPhone && tid === DEFAULT_TENANT_ID) {
+          console.log(`\n[WA][${tid}] Scan this QR code with WhatsApp (Linked Devices):`);
           qrcodeTerminal.generate(qr, { small: true });
         }
-        setBotState({
-          status: botState.pairingCode ? 'pairing_ready' : 'qr_ready',
+        setBotState(runtime, {
+          status: runtime.botState.pairingCode ? 'pairing_ready' : 'qr_ready',
           qrDataUrl: dataUrl,
           lastError: null
         });
@@ -2068,11 +2534,14 @@ export async function startWhatsAppBot() {
     }
 
     if (connection === 'open') {
-      reconnectAttempts = 0;
-      pendingPairingPhone = '';
+      runtime.reconnectAttempts = 0;
+      runtime.pendingPairingPhone = '';
+      // Reload fresh tenant & cloned services immediately on live WA connect
+      runtime.tenant = checkAndRolloverTenantUsage(tid);
+      runtime.services = getServices({ includeInactive: false, tenantId: tid });
       const myPhone = sanitizePhone(sock.user?.id || '');
       const myName = sock.user?.name || state.creds?.me?.name || null;
-      setBotState({
+      setBotState(runtime, {
         status: 'connected',
         connectedPhone: myPhone || null,
         connectedName: myName,
@@ -2080,16 +2549,18 @@ export async function startWhatsAppBot() {
         pairingCode: null,
         lastError: null
       });
-      console.log(`[WA] Connected as +${myPhone || 'unknown'}${myName ? ` (${myName})` : ''}`);
+      console.log(
+        `[WA][${tid}] Connected as +${myPhone || 'unknown'}${myName ? ` (${myName})` : ''} (${runtime.services.length} active services)`
+      );
     }
 
     if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const errMsg = lastDisconnect?.error?.message || `Disconnect code ${statusCode || 'unknown'}`;
-      console.warn(`[WA] Connection closed: ${errMsg}`);
+      console.warn(`[WA][${tid}] Connection closed: ${errMsg}`);
 
       if (statusCode === DisconnectReason.loggedOut) {
-        setBotState({
+        setBotState(runtime, {
           status: 'logged_out',
           connectedPhone: null,
           connectedName: null,
@@ -2097,35 +2568,35 @@ export async function startWhatsAppBot() {
           pairingCode: null,
           lastError: 'Session logged out. Click "Generate New QR / Reset Session" to re-link.'
         });
-        console.error('[WA] Logged out from WhatsApp. Reset session from dashboard or delete ./auth_info.');
+        console.error(`[WA][${tid}] Logged out from WhatsApp. Reset session from dashboard.`);
         return;
       }
 
-      reconnectAttempts += 1;
-      const delayMs = Math.min(2000 * Math.pow(1.5, reconnectAttempts - 1), 15000);
-      setBotState({
+      runtime.reconnectAttempts += 1;
+      const delayMs = Math.min(2000 * Math.pow(1.5, runtime.reconnectAttempts - 1), 15000);
+      setBotState(runtime, {
         status: 'disconnected',
         connectedPhone: null,
         connectedName: null,
         lastError: errMsg
       });
-      console.log(`[WA] Reconnecting in ${Math.round(delayMs / 1000)}s (attempt ${reconnectAttempts})...`);
-      reconnectTimer = setTimeout(() => {
-        if (gen !== currentSocketGen) return;
-        startWhatsAppBot().catch((err) => {
-          console.error('[WA] Reconnect error:', err.message);
+      console.log(`[WA][${tid}] Reconnecting in ${Math.round(delayMs / 1000)}s (attempt ${runtime.reconnectAttempts})...`);
+      runtime.reconnectTimer = setTimeout(() => {
+        if (gen !== runtime.currentSocketGen) return;
+        startWhatsAppBot(tid).catch((err) => {
+          console.error(`[WA][${tid}] Reconnect error:`, err.message);
         });
       }, delayMs);
     }
   });
 
   sock.ev.on('messages.upsert', ({ messages, type }) => {
-    if (gen !== currentSocketGen || type !== 'notify') return;
+    if (gen !== runtime.currentSocketGen || type !== 'notify') return;
     for (const msg of messages) {
       try {
-        bufferIncomingMessage(sock, msg);
+        bufferIncomingMessage(sock, msg, runtime);
       } catch (err) {
-        console.error('[WA] Buffering message error:', err);
+        console.error(`[WA][${tid}] Buffering message error:`, err);
       }
     }
   });
@@ -2133,6 +2604,26 @@ export async function startWhatsAppBot() {
   return sock;
 }
 
-export function getActiveSocket() {
-  return activeSock;
+export function startTenantBot(tenantId = DEFAULT_TENANT_ID) {
+  return startWhatsAppBot(tenantId);
+}
+
+/**
+ * Boots all tenant bots whose auth folder already exists or are active SaaS tenants.
+ */
+export async function startAllActiveTenantBots() {
+  const tenants = listTenants();
+  for (const t of tenants) {
+    const runtime = getTenantRuntime(t.id);
+    const hasExistingAuth = fs.existsSync(path.join(runtime.authDir, 'creds.json'));
+    if (t.id === DEFAULT_TENANT_ID || t.status === 'active' || hasExistingAuth) {
+      startWhatsAppBot(t.id).catch((err) => {
+        console.error(`[WA][${t.id}] Startup error:`, err.message);
+      });
+    }
+  }
+}
+
+export function getActiveSocket(tenantId = DEFAULT_TENANT_ID) {
+  return getTenantRuntime(tenantId).sock;
 }

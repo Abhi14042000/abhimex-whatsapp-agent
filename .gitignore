@@ -7,3 +7,6 @@ exports/
 *.db-shm
 *.db-wal
 npm-debug.log*
+
+auth_sessions/
+assets/qr/

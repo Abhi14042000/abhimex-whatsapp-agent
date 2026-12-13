@@ -1,9 +1,17 @@
 import fs from 'node:fs';
 import { GoogleGenAI, Type } from '@google/genai';
-import { getAllActiveServices, getServiceByKey, getServices } from './db.js';
+import {
+  DEFAULT_TENANT_ID,
+  getAllActiveServices,
+  getRecentMessageLogs,
+  getServiceByKey,
+  getServices,
+  getTenantById
+} from './db.js';
 
 export function getServicesList(options = {}) {
-  return options.includeInactive ? getServices(options) : getAllActiveServices();
+  const tenantId = options.tenantId || DEFAULT_TENANT_ID;
+  return options.includeInactive ? getServices({ ...options, tenantId }) : getAllActiveServices(tenantId);
 }
 
 export function getServiceById(serviceKey, options = {}) {
@@ -14,14 +22,67 @@ function getModelName() {
   return process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
 }
 
-function getClient() {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+export function resolveTenantApiKey(tenant = null) {
+  if (tenant?.api_mode === 'byok' && tenant?.byok_gemini_key) {
+    const cleanKey = String(tenant.byok_gemini_key).trim();
+    if (cleanKey) {
+      return cleanKey;
+    }
+  }
+  return null;
+}
+
+export function hasValidGeminiKey(tenant = null) {
+  const apiKey = resolveTenantApiKey(tenant) || process.env.GEMINI_API_KEY?.trim() || '';
+  return Boolean(apiKey && apiKey !== 'your_gemini_api_key_here');
+}
+
+function getClient(apiKeyOverride = null) {
+  const apiKey = apiKeyOverride?.trim() || process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'your_gemini_api_key_here') {
-    const err = new Error('GEMINI_API_KEY is not configured in .env');
+    const err = new Error('GEMINI_API_KEY is not configured');
     err.code = 'MISSING_API_KEY';
     throw err;
   }
   return new GoogleGenAI({ apiKey });
+}
+
+function extractShortGeminiError(err) {
+  const raw = String(err?.message || err || 'Gemini key verification failed').trim();
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.error?.message) {
+      const status = parsed?.error?.status ? `${parsed.error.status}: ` : '';
+      return `${status}${parsed.error.message}`.slice(0, 180);
+    }
+  } catch {
+    // not raw JSON
+  }
+  const statusMatch = raw.match(/\b(API_KEY_INVALID|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED)\b/i);
+  const msgMatch = raw.match(/"message"\s*:\s*"([^"]+)"/);
+  if (msgMatch?.[1]) {
+    return (statusMatch ? `${statusMatch[1]}: ${msgMatch[1]}` : msgMatch[1]).slice(0, 180);
+  }
+  return raw.slice(0, 180);
+}
+
+export async function testGeminiApiKey(apiKey) {
+  const cleanKey = String(apiKey || '').trim();
+  if (!cleanKey) {
+    return { ok: false, error: 'Please paste a Gemini API key or save one first.' };
+  }
+  try {
+    const ai = new GoogleGenAI({ apiKey: cleanKey });
+    const model = getModelName();
+    const res = await ai.models.generateContent({
+      model,
+      contents: [{ text: 'Reply OK' }],
+      config: { maxOutputTokens: 16, temperature: 0 }
+    });
+    return { ok: true, model, sample: String(res.text || 'OK').trim().slice(0, 60) };
+  } catch (err) {
+    return { ok: false, error: extractShortGeminiError(err) };
+  }
 }
 
 function sleep(ms) {
@@ -47,8 +108,8 @@ function extractJsonFromText(text) {
   }
 }
 
-const QUOTA_ALERT_COOLDOWN_MS = 60 * 60 * 1000; // max 1 owner alert per 60 minutes
-let lastQuotaAlertAt = 0;
+const QUOTA_ALERT_COOLDOWN_MS = 60 * 60 * 1000; // max 1 owner alert per 60 minutes per tenant
+const quotaAlertTimes = new Map();
 let quotaAlertHandler = null;
 
 export function setQuotaAlertHandler(handlerFn) {
@@ -65,18 +126,20 @@ export function isQuotaExceededError(err) {
   );
 }
 
-export async function triggerQuotaAlertIfDue(err) {
+export async function triggerQuotaAlertIfDue(err, tenantId = DEFAULT_TENANT_ID) {
   if (!isQuotaExceededError(err)) return false;
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
   const now = Date.now();
-  if (now - lastQuotaAlertAt < QUOTA_ALERT_COOLDOWN_MS) {
+  const lastAt = quotaAlertTimes.get(tid) || 0;
+  if (now - lastAt < QUOTA_ALERT_COOLDOWN_MS) {
     return false;
   }
-  lastQuotaAlertAt = now;
+  quotaAlertTimes.set(tid, now);
   if (quotaAlertHandler) {
     try {
-      await quotaAlertHandler(err);
+      await quotaAlertHandler(err, tid);
     } catch (cbErr) {
-      console.error('[Quota Alert] Failed dispatching owner alert:', cbErr.message);
+      console.error(`[Quota Alert][${tid}] Failed dispatching owner alert:`, cbErr.message);
     }
   }
   return true;
@@ -86,8 +149,14 @@ export async function triggerQuotaAlertIfDue(err) {
  * Calls `ai.models.generateContent` with structured JSON schema enforcement,
  * minimal thinking latency, and at most 1 fast 1-second retry on transient errors.
  */
-async function callGeminiStructured({ systemInstruction, contents, responseSchema }) {
-  const ai = getClient();
+async function callGeminiStructured({
+  systemInstruction,
+  contents,
+  responseSchema,
+  apiKeyOverride = null,
+  tenantId = DEFAULT_TENANT_ID
+}) {
+  const ai = getClient(apiKeyOverride);
   const model = getModelName();
   const thinkingConfig = model.startsWith('gemini-2.5')
     ? { thinkingBudget: 0 }
@@ -111,7 +180,7 @@ async function callGeminiStructured({ systemInstruction, contents, responseSchem
       return extractJsonFromText(response.text);
     } catch (err) {
       lastError = err;
-      console.error(`[Gemini API Error] (model=${model}, attempt=${attempt + 1}):`, err);
+      console.error(`[Gemini API Error][${tenantId}] (model=${model}, attempt=${attempt + 1}):`, err);
 
       const status = err?.status || err?.code;
       const msg = String(err?.message || '');
@@ -139,7 +208,7 @@ async function callGeminiStructured({ systemInstruction, contents, responseSchem
 
   if (isQuotaExceededError(lastError)) {
     lastError.isQuotaExceeded = true;
-    await triggerQuotaAlertIfDue(lastError);
+    await triggerQuotaAlertIfDue(lastError, tenantId);
   }
 
   throw lastError;
@@ -164,33 +233,55 @@ export function getTodayIstDate() {
   }).format(new Date());
 }
 
-export function getConfiguredMerchantInfo() {
+export function getConfiguredMerchantInfo(tenant = null) {
+  const isDefault = !tenant || tenant.id === DEFAULT_TENANT_ID;
+  if (!isDefault) {
+    const names = [tenant.business_name, tenant.owner_name].filter(Boolean);
+    return {
+      merchantName: names.join(', ') || 'Service Center',
+      merchantUpi: String(tenant.upi_id || '').trim(),
+      bankDetails: ''
+    };
+  }
+
   const merchantName =
     process.env.MERCHANT_NAME?.trim() ||
     'Abhimex Multiservices, Gaikwad Abhishek, Abhishek Ramlal Gaikwad';
-  const rawUpi = process.env.MERCHANT_UPI_ID?.trim() || process.env.UPI_ID?.trim() || '';
+  const rawUpi =
+    String(tenant?.upi_id || '').trim() ||
+    process.env.MERCHANT_UPI_ID?.trim() ||
+    process.env.UPI_ID?.trim() ||
+    '';
   const merchantUpi = rawUpi && rawUpi !== 'yourupi@bank' ? rawUpi : '';
   const bankDetails = process.env.BANK_DETAILS?.trim() || '';
   return { merchantName, merchantUpi, bankDetails };
 }
 
 /**
- * Case-insensitive, token-set matching for MERCHANT_NAME and MERCHANT_UPI_ID (both comma-separated).
- * Handles banking formats like "ABHISHEK RAMLAL GAIKWAD" vs "GAIKWAD ABHISHEK RAMLAL" vs "Abhishek Ramlal Gaikwad".
+ * Case-insensitive, token-set matching for merchant names & UPI IDs (supports multi-tenant branding).
  */
-export function verifyMerchantReceiver(receiverName, receiverUpi) {
-  const configuredNames = String(process.env.MERCHANT_NAME || '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+export function verifyMerchantReceiver(receiverName, receiverUpi, tenant = null) {
+  const isDefault = !tenant || tenant.id === DEFAULT_TENANT_ID;
+  const configuredNames = isDefault
+    ? String(process.env.MERCHANT_NAME || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
 
   const allowedNames = Array.from(
-    new Set([
-      ...configuredNames,
-      'Abhimex Multiservices',
-      'Gaikwad Abhishek',
-      'Abhishek Ramlal Gaikwad'
-    ])
+    new Set(
+      isDefault
+        ? [
+            ...configuredNames,
+            tenant?.business_name,
+            tenant?.owner_name,
+            'Abhimex Multiservices',
+            'Gaikwad Abhishek',
+            'Abhishek Ramlal Gaikwad'
+          ].filter(Boolean)
+        : [tenant.business_name, tenant.owner_name].filter(Boolean)
+    )
   );
 
   const normalizeText = (str) =>
@@ -206,7 +297,10 @@ export function verifyMerchantReceiver(receiverName, receiverUpi) {
   const normReceiverUpi = String(receiverUpi || '').trim().toLowerCase();
   const isMaskedUpi = normReceiverUpi.includes('*') || normReceiverUpi.includes('xxx');
 
-  const allowedUpis = String(process.env.MERCHANT_UPI_ID || '')
+  const rawUpis = isDefault
+    ? [tenant?.upi_id, process.env.MERCHANT_UPI_ID].filter(Boolean).join(',')
+    : String(tenant?.upi_id || '');
+  const allowedUpis = rawUpis
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter((u) => Boolean(u) && u !== 'yourupi@bank');
@@ -249,10 +343,15 @@ export function verifyMerchantReceiver(receiverName, receiverUpi) {
  * Analyzes customer text messages using active services loaded dynamically from SQLite.
  * Passes exact MERCHANT_NAME, MERCHANT_UPI_ID, and BANK_DETAILS so Gemini never hallucinates fake UPI IDs.
  */
-export async function processTextEnquiry({ message, session, isStaff = false }) {
-  const activeServices = getAllActiveServices();
+export async function processTextEnquiry({ message, session, isStaff = false, tenant = null }) {
+  const tenantId = tenant?.id || session?.tenant_id || DEFAULT_TENANT_ID;
+  const resolvedTenant = tenant || getTenantById(tenantId);
+  const bizName = resolvedTenant?.business_name || 'Abhimex Multiservices';
+  const bizAddress = resolvedTenant?.office_address || 'Dhayari, Pune';
+  const activeServices = getAllActiveServices(tenantId);
   const isNewSession = session.state === 'IDLE' && !session.service_id;
-  const { merchantName, merchantUpi, bankDetails } = getConfiguredMerchantInfo();
+  const { merchantName, merchantUpi, bankDetails } = getConfiguredMerchantInfo(resolvedTenant);
+  const apiKeyOverride = resolveTenantApiKey(resolvedTenant);
 
   const formatServiceDocsSummary = (s) => {
     const rules = s.doc_rules || { mandatory: s.required_docs || [], any_of: [], optional: [], required_text_fields: [] };
@@ -292,12 +391,12 @@ export async function processTextEnquiry({ message, session, isStaff = false }) 
   const rentRule =
     `RENT / MISSING ADDRESS PROOF ADD-ON RULE:
 - If customer mentions living on rent (भाड्याने राहतो / rent / rented house) OR lacking an electricity bill / property tax receipt / address proof (लाईट बिल नाही / address proof नाही / घरपट्टी नाही), set needs_rent_addon=true.
-- Explain politely in Marathi (or English if writing in English) that Abhimex Multiservices will prepare a *Sahamati Patra / Rent Agreement* for *₹300 extra*, and we will also need *House Owner's Aadhaar Card* and *House Owner's Passport Photo*.`;
+- Explain politely in Marathi (or English if writing in English) that ${bizName} will prepare a *Sahamati Patra / Rent Agreement* for *₹300 extra*, and we will also need *House Owner's Aadhaar Card* and *House Owner's Passport Photo*.`;
 
   const statusCheckRule =
     `APPLICATION / ORDER STATUS RULE:
 - If the sender asks about an application/order status (e.g., "status kay ahe", "maza form tayar jhala ka", "status check", "status", "check status", "certificate kadhi milnar", or sends a Receipt No like "1005" / "#1005", Token No, or Order ID like "ABX-20261211-6110"), set intent="CHECK_STATUS".
-- Extract any 10/12-digit mobile number, Receipt No (e.g. "1005"), Token No, Order ID ("ABX-..."), OR customer name mentioned for lookup into lookup_query (e.g., "status check Rahul" -> lookup_query="Rahul"; "status 1005" -> lookup_query="1005"; "status check" alone -> lookup_query=null).${isStaff ? '\n- NOTE: Sender is an Abhimex Office/Staff member.' : ''}`;
+- Extract any 10/12-digit mobile number, Receipt No (e.g. "1005"), Token No, Order ID ("ABX-..."), OR customer name mentioned for lookup into lookup_query (e.g., "status check Rahul" -> lookup_query="Rahul"; "status 1005" -> lookup_query="1005"; "status check" alone -> lookup_query=null).${isStaff ? `\n- NOTE: Sender is an ${bizName} Office/Staff member.` : ''}`;
 
   const strictDocGuardrail =
     `STRICT DOCUMENT CHECKLIST & OPTIONAL/OR-GROUP RULES:
@@ -308,7 +407,7 @@ export async function processTextEnquiry({ message, session, isStaff = false }) 
 
   let systemInstruction;
   if (isNewSession) {
-    systemInstruction = `WhatsApp assistant for Abhimex Multiservices (Dhayari, Pune).
+    systemInstruction = `WhatsApp assistant for ${bizName}${bizAddress ? ` (${bizAddress})` : ''}.
 Active Services:\n${catalogLines}
 Rules:
 - Reply in Marathi (Devanagari) if user writes Marathi/Roman-Marathi or ambiguous greeting ("Hi","Hello","Namaskar"); reply in English if user writes clear English.
@@ -333,7 +432,7 @@ ${paymentAntiHallucinationRule}`;
 
     const totalFee = Number(session.base_fee || session.service_fee || 0) + Number(session.extra_fee || 0);
 
-    systemInstruction = `WhatsApp assistant for Abhimex Multiservices (Dhayari, Pune).
+    systemInstruction = `WhatsApp assistant for ${bizName}${bizAddress ? ` (${bizAddress})` : ''}.
 Active Services:\n${catalogLines}
 Current Session: state=${session.state}, service=${session.service_name || 'None'} (${session.service_id || 'None'}), base_fee=₹${session.base_fee || 0}, extra_fee=₹${session.extra_fee || 0}, total_fee=₹${totalFee}, missing_mandatory=${JSON.stringify(missingMandatory)}, missing_any_of_groups=${JSON.stringify(missingAnyOf)}, missing_text_fields=${JSON.stringify(missingTextFields)}, lang=${session.preferred_lang || 'mr'}.
 Rules:
@@ -416,10 +515,19 @@ ${paymentAntiHallucinationRule}`;
     ]
   };
 
+  const recentLogs = session?.phone ? getRecentMessageLogs(session.phone, tenantId, 6) : [];
+  const historyText = recentLogs.length
+    ? `Recent conversation:\n${recentLogs
+        .map((m) => `${m.direction === 'in' ? 'Customer' : 'Bot'}: ${String(m.content || '').slice(0, 240)}`)
+        .join('\n')}\n\n`
+    : '';
+
   return callGeminiStructured({
     systemInstruction,
-    contents: [{ text: `Customer message: "${message}"` }],
-    responseSchema
+    contents: [{ text: `${historyText}Customer message: "${message}"` }],
+    responseSchema,
+    apiKeyOverride,
+    tenantId
   });
 }
 
@@ -427,11 +535,22 @@ ${paymentAntiHallucinationRule}`;
  * Uses Gemini Vision to classify, verify clarity, match against remaining required docs,
  * and extract citizen KYC fields from an uploaded Image or PDF.
  */
-export async function verifyUploadedDocument({ filePath, mimeType, caption, session, remainingDocs }) {
+export async function verifyUploadedDocument({
+  filePath,
+  mimeType,
+  caption,
+  session,
+  remainingDocs,
+  tenant = null
+}) {
+  const tenantId = tenant?.id || session?.tenant_id || DEFAULT_TENANT_ID;
+  const resolvedTenant = tenant || getTenantById(tenantId);
+  const bizName = resolvedTenant?.business_name || 'Abhimex Multiservices';
+  const apiKeyOverride = resolveTenantApiKey(resolvedTenant);
   const lang = session.preferred_lang || 'mr';
   const mediaPart = buildMediaPart(filePath, mimeType);
 
-  const systemInstruction = `Document verification AI for Abhimex Multiservices (Dhayari, Pune).
+  const systemInstruction = `Document verification AI for ${bizName}.
 Service: "${session.service_name || 'citizen service'}".
 Accepted document slots: ${JSON.stringify(remainingDocs.map((d) => ({ key: d.key, label: d.label, hints: d.hints, optional: Boolean(d.isOptional) })))}
 Tasks:
@@ -483,7 +602,9 @@ Tasks:
   return callGeminiStructured({
     systemInstruction,
     contents: [mediaPart, { text: promptText }],
-    responseSchema
+    responseSchema,
+    apiKeyOverride,
+    tenantId
   });
 }
 
@@ -491,12 +612,22 @@ Tasks:
  * Uses Gemini Vision to validate a UPI payment screenshot/PDF:
  * extracts receiver_name, receiver_upi, payment_date, payment_time, paid_amount, utr_number, payment_app.
  */
-export async function verifyPaymentScreenshot({ filePath, mimeType, expectedAmount, session }) {
+export async function verifyPaymentScreenshot({
+  filePath,
+  mimeType,
+  expectedAmount,
+  session,
+  tenant = null
+}) {
+  const tenantId = tenant?.id || session?.tenant_id || DEFAULT_TENANT_ID;
+  const resolvedTenant = tenant || getTenantById(tenantId);
+  const bizName = resolvedTenant?.business_name || 'Abhimex Multiservices';
+  const apiKeyOverride = resolveTenantApiKey(resolvedTenant);
   const lang = session.preferred_lang || 'mr';
   const mediaPart = buildMediaPart(filePath, mimeType);
   const todayIst = getTodayIstDate();
 
-  const systemInstruction = `Strict UPI Payment Receipt Verification AI for Abhimex Multiservices (Dhayari, Pune).
+  const systemInstruction = `Strict UPI Payment Receipt Verification AI for ${bizName}.
 Today's Date (IST): ${todayIst}.
 Expected Amount: ₹${expectedAmount} for "${session.service_name}".
 
@@ -561,6 +692,8 @@ Extract EVERY field accurately from the image/PDF:
         text: `Verify this UPI payment receipt for ₹${expectedAmount}. Extract receiver_name, receiver_upi, payment_date (YYYY-MM-DD), paid_amount, 12-digit utr_number, and payment_app.`
       }
     ],
-    responseSchema
+    responseSchema,
+    apiKeyOverride,
+    tenantId
   });
 }

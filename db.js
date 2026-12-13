@@ -1,12 +1,58 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import * as XLSX from 'xlsx';
 
 const DB_PATH = path.resolve(process.env.DB_PATH || './abhimex_agent.db');
 const SERVICES_SEED_PATH = path.resolve('./services.json');
+export const DEFAULT_TENANT_ID = 'abhimex_default';
+
+const CORE_8_SERVICE_KEYS = [
+  'aadhaar_address_change',
+  'new_pan_card',
+  'gazette_name_change',
+  'two_wheeler_licence',
+  'food_licence',
+  'police_verification',
+  'shop_act_licence',
+  'udyam_aadhaar'
+];
 
 let dbInstance = null;
+
+export function getTodayIstDateLocal() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
+}
+
+export function getCurrentIstMonthLocal() {
+  return getTodayIstDateLocal().slice(0, 7);
+}
+
+export function hashPassword(plainPassword) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(plainPassword || ''), salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPasswordHash(plainPassword, storedHash) {
+  if (!storedHash || !String(storedHash).includes(':')) return false;
+  const [salt, expectedHex] = String(storedHash).split(':');
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(String(plainPassword || ''), salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Safely parses JSON stored in SQLite text columns.
@@ -146,35 +192,81 @@ export function normalizeRequiredDocs(input) {
  * Seeds missing services from `services.json` and upgrades legacy flat-array rows
  * to structured `doc_rules` without overwriting user-customized `doc_rules`.
  */
-function seedServicesIfEmpty(db) {
+function seedDefaultTenantAndServices(db) {
+  const ts = nowIso();
+  const currentMonth = getCurrentIstMonthLocal();
+
+  // 1. Auto-seed primary Abhimex Multiservices tenant if missing
+  const existingDefault = db.prepare('SELECT id FROM tenants WHERE id = ?').get(DEFAULT_TENANT_ID);
+  if (!existingDefault) {
+    const rawUpi = process.env.MERCHANT_UPI_ID?.trim() || process.env.UPI_ID?.trim() || '';
+    const defaultUpi = rawUpi && rawUpi !== 'yourupi@bank' ? rawUpi : '';
+    const defaultUsername = process.env.DEFAULT_TENANT_USER?.trim() || 'abhimex';
+    const defaultPass = process.env.DEFAULT_TENANT_PASS?.trim() || process.env.ADMIN_PASS?.trim() || 'Abhimex@2026';
+
+    db.prepare(`
+      INSERT INTO tenants (
+        id, business_name, owner_name, username, password_hash,
+        owner_phone, office_phones, office_address, office_hours,
+        plan_name, status, expiry_date, monthly_ai_limit, ai_calls_used,
+        usage_month, quota_80_alert_sent, api_mode, byok_gemini_key,
+        storage_mode, crm_db_path, qr_image_path, upi_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 'managed', '', 'abhimex_crm', ?, ?, ?, ?)
+    `).run(
+      DEFAULT_TENANT_ID,
+      process.env.SHOP_NAME?.trim() || 'Abhimex Multiservices',
+      'Abhishek Gaikwad',
+      defaultUsername,
+      hashPassword(defaultPass),
+      process.env.OWNER_PHONE?.trim() || '918605192561',
+      '8605192561 / 9075192561',
+      'Abhimex Multiservices, Benkar Wasti, Dhayari, Pune',
+      'सकाळी १०:०० ते संध्याकाळी ८:००',
+      'Enterprise (Default)',
+      'active',
+      '2028-03-08',
+      999999,
+      currentMonth,
+      process.env.ABHIMEX_CRM_DB_PATH?.trim() || '',
+      process.env.PAYMENT_QR_PATH?.trim() || './assets/payment_qr.png',
+      defaultUpi,
+      ts
+    );
+  }
+
+  // 2. Seed services.json into abhimex_default
   if (!fs.existsSync(SERVICES_SEED_PATH)) return;
 
   const raw = fs.readFileSync(SERVICES_SEED_PATH, 'utf8');
   const parsed = safeJsonParse(raw, { services: [] });
   const list = Array.isArray(parsed.services) ? parsed.services : [];
-  const ts = nowIso();
 
   const insertStmt = db.prepare(`
     INSERT OR IGNORE INTO services (
-      service_key, name, name_mr, fee, duration, required_docs_json, notes, is_active, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+      tenant_id, service_key, name, name_mr, fee, duration, required_docs_json, notes, is_active, show_in_menu, sort_order, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)
   `);
 
-  const selectExistingStmt = db.prepare('SELECT id, required_docs_json FROM services WHERE service_key = ?');
+  const selectExistingStmt = db.prepare(
+    'SELECT id, required_docs_json FROM services WHERE tenant_id = ? AND service_key = ?'
+  );
   const upgradeStmt = db.prepare(`
     UPDATE services
     SET name = ?, name_mr = ?, fee = ?, duration = ?, required_docs_json = ?, updated_at = ?
     WHERE id = ?
   `);
 
+  let idx = 0;
   for (const s of list) {
+    idx += 1;
     const key = slugifyKey(s.id || s.name);
     const rules = normalizeDocRules(s.doc_rules || s.required_docs || {});
     const rulesJson = JSON.stringify(rules);
-    const existing = selectExistingStmt.get(key);
+    const existing = selectExistingStmt.get(DEFAULT_TENANT_ID, key);
 
     if (!existing) {
       insertStmt.run(
+        DEFAULT_TENANT_ID,
         key,
         s.name,
         s.name_mr || s.name,
@@ -182,11 +274,11 @@ function seedServicesIfEmpty(db) {
         s.processing_time || s.duration || '7-10 working days',
         rulesJson,
         s.notes || '',
+        idx,
         ts,
         ts
       );
     } else if (String(existing.required_docs_json || '').trim().startsWith('[')) {
-      // Automatically migrate legacy flat-array service rows to structured doc_rules
       upgradeStmt.run(
         s.name,
         s.name_mr || s.name,
@@ -199,9 +291,9 @@ function seedServicesIfEmpty(db) {
     }
   }
 
-  // Deactivate legacy aadhaar_update if aadhaar_address_change is active so there is no duplicate Aadhaar service
-  const hasNewAadhaar = selectExistingStmt.get('aadhaar_address_change');
-  const legacyAadhaar = selectExistingStmt.get('aadhaar_update');
+  // Deactivate legacy aadhaar_update if aadhaar_address_change is active
+  const hasNewAadhaar = selectExistingStmt.get(DEFAULT_TENANT_ID, 'aadhaar_address_change');
+  const legacyAadhaar = selectExistingStmt.get(DEFAULT_TENANT_ID, 'aadhaar_update');
   if (hasNewAadhaar && legacyAadhaar && String(legacyAadhaar.required_docs_json || '').trim().startsWith('[')) {
     db.prepare('UPDATE services SET is_active = 0, show_in_menu = 0, updated_at = ? WHERE id = ?').run(
       ts,
@@ -209,9 +301,11 @@ function seedServicesIfEmpty(db) {
     );
   }
 
-  // On initial setup (only if zero services have show_in_menu = 1), default-enable the first 9 active services
+  // Default-enable first 9 active services for abhimex_default only when zero have show_in_menu = 1
   const menuCount = Number(
-    db.prepare('SELECT COUNT(*) AS cnt FROM services WHERE is_active = 1 AND show_in_menu = 1').get().cnt
+    db
+      .prepare('SELECT COUNT(*) AS cnt FROM services WHERE tenant_id = ? AND is_active = 1 AND show_in_menu = 1')
+      .get(DEFAULT_TENANT_ID).cnt
   );
   if (menuCount === 0) {
     db.prepare(`
@@ -219,17 +313,17 @@ function seedServicesIfEmpty(db) {
       SET show_in_menu = 1
       WHERE id IN (
         SELECT id FROM services
-        WHERE is_active = 1
+        WHERE tenant_id = ? AND is_active = 1
         ORDER BY sort_order ASC, id ASC
         LIMIT 9
       )
-    `).run();
+    `).run(DEFAULT_TENANT_ID);
   }
 }
 
 /**
- * Initializes SQLite connection using Node.js built-in `node:sqlite` (zero native builds).
- * Schema uses standard SQL types so migrating to MySQL later is straightforward.
+ * Initializes SQLite connection using Node.js built-in `node:sqlite` (zero native builds)
+ * and safely migrates single-tenant databases to composite multi-tenant keys.
  */
 export function initDb() {
   if (dbInstance) return dbInstance;
@@ -239,9 +333,36 @@ export function initDb() {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
 
   db.exec(`
+    CREATE TABLE IF NOT EXISTS tenants (
+      id TEXT PRIMARY KEY,
+      business_name TEXT NOT NULL,
+      owner_name TEXT NOT NULL,
+      username TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      owner_phone TEXT NOT NULL,
+      office_phones TEXT NOT NULL,
+      office_address TEXT DEFAULT '',
+      office_hours TEXT DEFAULT 'सकाळी १०:०० ते संध्याकाळी ८:००',
+      plan_name TEXT DEFAULT 'Starter',
+      status TEXT DEFAULT 'active',
+      expiry_date TEXT NOT NULL,
+      monthly_ai_limit INTEGER DEFAULT 600,
+      ai_calls_used INTEGER DEFAULT 0,
+      usage_month TEXT NOT NULL,
+      quota_80_alert_sent INTEGER DEFAULT 0,
+      api_mode TEXT DEFAULT 'managed',
+      byok_gemini_key TEXT DEFAULT '',
+      storage_mode TEXT DEFAULT 'standalone_excel',
+      crm_db_path TEXT DEFAULT '',
+      qr_image_path TEXT DEFAULT '',
+      upi_id TEXT DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS services (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      service_key TEXT NOT NULL UNIQUE,
+      tenant_id TEXT NOT NULL DEFAULT 'abhimex_default',
+      service_key TEXT NOT NULL,
       name TEXT NOT NULL,
       name_mr TEXT,
       fee INTEGER NOT NULL DEFAULT 0,
@@ -252,13 +373,13 @@ export function initDb() {
       show_in_menu INTEGER NOT NULL DEFAULT 0,
       sort_order INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      UNIQUE(tenant_id, service_key)
     );
 
-    CREATE INDEX IF NOT EXISTS idx_services_key ON services(service_key);
-
     CREATE TABLE IF NOT EXISTS customer_sessions (
-      phone TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL DEFAULT 'abhimex_default',
+      phone TEXT NOT NULL,
       customer_name TEXT,
       preferred_lang TEXT NOT NULL DEFAULT 'mr',
       state TEXT NOT NULL DEFAULT 'IDLE',
@@ -272,15 +393,18 @@ export function initDb() {
       collected_docs_json TEXT NOT NULL DEFAULT '[]',
       extracted_data_json TEXT NOT NULL DEFAULT '{}',
       awaiting_staff_lookup INTEGER NOT NULL DEFAULT 0,
+      awaiting_status_lookup INTEGER NOT NULL DEFAULT 0,
       menu_step TEXT NOT NULL DEFAULT 'NONE',
       menu_service_keys_json TEXT NOT NULL DEFAULT '[]',
       last_message TEXT,
       created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, phone)
     );
 
     CREATE TABLE IF NOT EXISTS collected_documents (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id TEXT NOT NULL DEFAULT 'abhimex_default',
       order_id TEXT,
       phone TEXT NOT NULL,
       service_id TEXT,
@@ -296,32 +420,29 @@ export function initDb() {
       created_at TEXT NOT NULL
     );
 
-    CREATE INDEX IF NOT EXISTS idx_collected_docs_phone ON collected_documents(phone);
-    CREATE INDEX IF NOT EXISTS idx_collected_docs_order ON collected_documents(order_id);
-
     CREATE TABLE IF NOT EXISTS crm_orders (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id TEXT NOT NULL DEFAULT 'abhimex_default',
       order_id TEXT NOT NULL UNIQUE,
       customer_name TEXT NOT NULL,
       phone TEXT NOT NULL,
       service_id TEXT NOT NULL,
       service_name TEXT NOT NULL,
       amount INTEGER NOT NULL,
-      utr_number TEXT NOT NULL UNIQUE,
+      utr_number TEXT NOT NULL,
       payment_app TEXT,
       extracted_json TEXT NOT NULL,
       docs_folder_path TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'Paid - Ready for Form',
       remarks TEXT DEFAULT '',
       created_at TEXT NOT NULL,
-      updated_at TEXT
+      updated_at TEXT,
+      UNIQUE(tenant_id, utr_number)
     );
-
-    CREATE INDEX IF NOT EXISTS idx_crm_orders_phone ON crm_orders(phone);
-    CREATE INDEX IF NOT EXISTS idx_crm_orders_utr ON crm_orders(utr_number);
 
     CREATE TABLE IF NOT EXISTS message_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id TEXT NOT NULL DEFAULT 'abhimex_default',
       phone TEXT NOT NULL,
       direction TEXT NOT NULL,
       message_type TEXT NOT NULL,
@@ -329,56 +450,247 @@ export function initDb() {
       created_at TEXT NOT NULL
     );
 
-    CREATE INDEX IF NOT EXISTS idx_message_logs_phone ON message_logs(phone);
-
     CREATE TABLE IF NOT EXISTS bot_metadata (
-      key TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL DEFAULT 'abhimex_default',
+      key TEXT NOT NULL,
       value TEXT,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, key)
     );
   `);
 
-  // Safe schema migration for services (show_in_menu & sort_order)
+  // Safe migrations for existing single-tenant DBs -> rebuild composite unique/PK tables when needed
+  const serviceMasterSql =
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'services'").get()?.sql || '';
   const serviceCols = db.prepare('PRAGMA table_info(services)').all().map((c) => c.name);
-  if (!serviceCols.includes('show_in_menu')) {
-    db.exec('ALTER TABLE services ADD COLUMN show_in_menu INTEGER NOT NULL DEFAULT 0');
-  }
-  if (!serviceCols.includes('sort_order')) {
-    db.exec('ALTER TABLE services ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0');
+  if (!serviceCols.includes('tenant_id') || !/UNIQUE\s*\(\s*tenant_id\s*,\s*service_key\s*\)/i.test(serviceMasterSql)) {
+    const hasShowInMenu = serviceCols.includes('show_in_menu');
+    const hasSortOrder = serviceCols.includes('sort_order');
+    const hasTenant = serviceCols.includes('tenant_id');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE services_mt_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          tenant_id TEXT NOT NULL DEFAULT 'abhimex_default',
+          service_key TEXT NOT NULL,
+          name TEXT NOT NULL,
+          name_mr TEXT,
+          fee INTEGER NOT NULL DEFAULT 0,
+          duration TEXT NOT NULL DEFAULT '7-10 working days',
+          required_docs_json TEXT NOT NULL DEFAULT '[]',
+          notes TEXT DEFAULT '',
+          is_active INTEGER NOT NULL DEFAULT 1,
+          show_in_menu INTEGER NOT NULL DEFAULT 0,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(tenant_id, service_key)
+        );
+        INSERT INTO services_mt_new (
+          id, tenant_id, service_key, name, name_mr, fee, duration,
+          required_docs_json, notes, is_active, show_in_menu, sort_order, created_at, updated_at
+        )
+        SELECT
+          id,
+          ${hasTenant ? "COALESCE(NULLIF(tenant_id, ''), 'abhimex_default')" : "'abhimex_default'"},
+          service_key, name, name_mr, fee, duration,
+          required_docs_json, notes, is_active,
+          ${hasShowInMenu ? 'COALESCE(show_in_menu, 0)' : '0'},
+          ${hasSortOrder ? 'COALESCE(sort_order, 0)' : '0'},
+          created_at, updated_at
+        FROM services;
+        DROP TABLE services;
+        ALTER TABLE services_mt_new RENAME TO services;
+        CREATE INDEX IF NOT EXISTS idx_services_tenant_key ON services(tenant_id, service_key);
+      `);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
-  // Safe schema migration for existing DBs created before base_fee/extra_fee
+  const sessionMasterSql =
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'customer_sessions'").get()?.sql || '';
   const sessionCols = db.prepare('PRAGMA table_info(customer_sessions)').all().map((c) => c.name);
-  if (!sessionCols.includes('base_fee')) {
-    db.exec('ALTER TABLE customer_sessions ADD COLUMN base_fee INTEGER NOT NULL DEFAULT 0');
-    db.exec('UPDATE customer_sessions SET base_fee = service_fee WHERE base_fee = 0 AND service_fee > 0');
-  }
-  if (!sessionCols.includes('extra_fee')) {
-    db.exec('ALTER TABLE customer_sessions ADD COLUMN extra_fee INTEGER NOT NULL DEFAULT 0');
-  }
-  if (!sessionCols.includes('extra_reason')) {
-    db.exec('ALTER TABLE customer_sessions ADD COLUMN extra_reason TEXT');
-  }
-  if (!sessionCols.includes('awaiting_staff_lookup')) {
-    db.exec('ALTER TABLE customer_sessions ADD COLUMN awaiting_staff_lookup INTEGER NOT NULL DEFAULT 0');
-  }
-  if (!sessionCols.includes('menu_step')) {
-    db.exec("ALTER TABLE customer_sessions ADD COLUMN menu_step TEXT NOT NULL DEFAULT 'NONE'");
-  }
-  if (!sessionCols.includes('menu_service_keys_json')) {
-    db.exec("ALTER TABLE customer_sessions ADD COLUMN menu_service_keys_json TEXT NOT NULL DEFAULT '[]'");
+  if (
+    !sessionCols.includes('tenant_id') ||
+    !/PRIMARY\s+KEY\s*\(\s*tenant_id\s*,\s*phone\s*\)/i.test(sessionMasterSql)
+  ) {
+    const hasTenant = sessionCols.includes('tenant_id');
+    const hasBaseFee = sessionCols.includes('base_fee');
+    const hasExtraFee = sessionCols.includes('extra_fee');
+    const hasExtraReason = sessionCols.includes('extra_reason');
+    const hasStaff = sessionCols.includes('awaiting_staff_lookup');
+    const hasMenuStep = sessionCols.includes('menu_step');
+    const hasMenuKeys = sessionCols.includes('menu_service_keys_json');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE customer_sessions_mt_new (
+          tenant_id TEXT NOT NULL DEFAULT 'abhimex_default',
+          phone TEXT NOT NULL,
+          customer_name TEXT,
+          preferred_lang TEXT NOT NULL DEFAULT 'mr',
+          state TEXT NOT NULL DEFAULT 'IDLE',
+          service_id TEXT,
+          service_name TEXT,
+          service_fee INTEGER NOT NULL DEFAULT 0,
+          base_fee INTEGER NOT NULL DEFAULT 0,
+          extra_fee INTEGER NOT NULL DEFAULT 0,
+          extra_reason TEXT,
+          required_docs_json TEXT NOT NULL DEFAULT '[]',
+          collected_docs_json TEXT NOT NULL DEFAULT '[]',
+          extracted_data_json TEXT NOT NULL DEFAULT '{}',
+          awaiting_staff_lookup INTEGER NOT NULL DEFAULT 0,
+          menu_step TEXT NOT NULL DEFAULT 'NONE',
+          menu_service_keys_json TEXT NOT NULL DEFAULT '[]',
+          last_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (tenant_id, phone)
+        );
+        INSERT INTO customer_sessions_mt_new (
+          tenant_id, phone, customer_name, preferred_lang, state, service_id, service_name,
+          service_fee, base_fee, extra_fee, extra_reason, required_docs_json,
+          collected_docs_json, extracted_data_json, awaiting_staff_lookup,
+          menu_step, menu_service_keys_json, last_message, created_at, updated_at
+        )
+        SELECT
+          ${hasTenant ? "COALESCE(NULLIF(tenant_id, ''), 'abhimex_default')" : "'abhimex_default'"},
+          phone, customer_name, preferred_lang, state, service_id, service_name,
+          service_fee,
+          ${hasBaseFee ? 'COALESCE(base_fee, service_fee, 0)' : 'COALESCE(service_fee, 0)'},
+          ${hasExtraFee ? 'COALESCE(extra_fee, 0)' : '0'},
+          ${hasExtraReason ? 'extra_reason' : 'NULL'},
+          required_docs_json, collected_docs_json, extracted_data_json,
+          ${hasStaff ? 'COALESCE(awaiting_staff_lookup, 0)' : '0'},
+          ${hasMenuStep ? "COALESCE(menu_step, 'NONE')" : "'NONE'"},
+          ${hasMenuKeys ? "COALESCE(menu_service_keys_json, '[]')" : "'[]'"},
+          last_message, created_at, updated_at
+        FROM customer_sessions;
+        DROP TABLE customer_sessions;
+        ALTER TABLE customer_sessions_mt_new RENAME TO customer_sessions;
+      `);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
-  // Safe schema migration for crm_orders (remarks & updated_at)
+  const orderMasterSql =
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'crm_orders'").get()?.sql || '';
   const orderCols = db.prepare('PRAGMA table_info(crm_orders)').all().map((c) => c.name);
-  if (!orderCols.includes('remarks')) {
-    db.exec("ALTER TABLE crm_orders ADD COLUMN remarks TEXT DEFAULT ''");
-  }
-  if (!orderCols.includes('updated_at')) {
-    db.exec('ALTER TABLE crm_orders ADD COLUMN updated_at TEXT');
+  if (!orderCols.includes('tenant_id') || !/UNIQUE\s*\(\s*tenant_id\s*,\s*utr_number\s*\)/i.test(orderMasterSql)) {
+    const hasTenant = orderCols.includes('tenant_id');
+    const hasRemarks = orderCols.includes('remarks');
+    const hasUpdated = orderCols.includes('updated_at');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE crm_orders_mt_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          tenant_id TEXT NOT NULL DEFAULT 'abhimex_default',
+          order_id TEXT NOT NULL UNIQUE,
+          customer_name TEXT NOT NULL,
+          phone TEXT NOT NULL,
+          service_id TEXT NOT NULL,
+          service_name TEXT NOT NULL,
+          amount INTEGER NOT NULL,
+          utr_number TEXT NOT NULL,
+          payment_app TEXT,
+          extracted_json TEXT NOT NULL,
+          docs_folder_path TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'Paid - Ready for Form',
+          remarks TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT,
+          UNIQUE(tenant_id, utr_number)
+        );
+        INSERT INTO crm_orders_mt_new (
+          id, tenant_id, order_id, customer_name, phone, service_id, service_name,
+          amount, utr_number, payment_app, extracted_json, docs_folder_path,
+          status, remarks, created_at, updated_at
+        )
+        SELECT
+          id,
+          ${hasTenant ? "COALESCE(NULLIF(tenant_id, ''), 'abhimex_default')" : "'abhimex_default'"},
+          order_id, customer_name, phone, service_id, service_name,
+          amount, utr_number, payment_app, extracted_json, docs_folder_path,
+          status,
+          ${hasRemarks ? "COALESCE(remarks, '')" : "''"},
+          created_at,
+          ${hasUpdated ? 'updated_at' : 'created_at'}
+        FROM crm_orders;
+        DROP TABLE crm_orders;
+        ALTER TABLE crm_orders_mt_new RENAME TO crm_orders;
+        CREATE INDEX IF NOT EXISTS idx_crm_orders_phone ON crm_orders(tenant_id, phone);
+        CREATE INDEX IF NOT EXISTS idx_crm_orders_utr ON crm_orders(tenant_id, utr_number);
+      `);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
-  seedServicesIfEmpty(db);
+  const metaMasterSql =
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_metadata'").get()?.sql || '';
+  const metaCols = db.prepare('PRAGMA table_info(bot_metadata)').all().map((c) => c.name);
+  if (!metaCols.includes('tenant_id') || !/PRIMARY\s+KEY\s*\(\s*tenant_id\s*,\s*key\s*\)/i.test(metaMasterSql)) {
+    const hasTenant = metaCols.includes('tenant_id');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE bot_metadata_mt_new (
+          tenant_id TEXT NOT NULL DEFAULT 'abhimex_default',
+          key TEXT NOT NULL,
+          value TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (tenant_id, key)
+        );
+        INSERT INTO bot_metadata_mt_new (tenant_id, key, value, updated_at)
+        SELECT
+          ${hasTenant ? "COALESCE(NULLIF(tenant_id, ''), 'abhimex_default')" : "'abhimex_default'"},
+          key, value, updated_at
+        FROM bot_metadata;
+        DROP TABLE bot_metadata;
+        ALTER TABLE bot_metadata_mt_new RENAME TO bot_metadata;
+      `);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  const afterSessionCols = db.prepare('PRAGMA table_info(customer_sessions)').all().map((c) => c.name);
+  if (!afterSessionCols.includes('awaiting_status_lookup')) {
+    db.exec('ALTER TABLE customer_sessions ADD COLUMN awaiting_status_lookup INTEGER NOT NULL DEFAULT 0');
+  }
+
+  const docCols = db.prepare('PRAGMA table_info(collected_documents)').all().map((c) => c.name);
+  if (!docCols.includes('tenant_id')) {
+    db.exec("ALTER TABLE collected_documents ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'abhimex_default'");
+  }
+
+  const logCols = db.prepare('PRAGMA table_info(message_logs)').all().map((c) => c.name);
+  if (!logCols.includes('tenant_id')) {
+    db.exec("ALTER TABLE message_logs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'abhimex_default'");
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_services_tenant_key ON services(tenant_id, service_key);
+    CREATE INDEX IF NOT EXISTS idx_collected_docs_phone ON collected_documents(tenant_id, phone);
+    CREATE INDEX IF NOT EXISTS idx_collected_docs_order ON collected_documents(tenant_id, order_id);
+    CREATE INDEX IF NOT EXISTS idx_crm_orders_phone ON crm_orders(tenant_id, phone);
+    CREATE INDEX IF NOT EXISTS idx_crm_orders_utr ON crm_orders(tenant_id, utr_number);
+    CREATE INDEX IF NOT EXISTS idx_message_logs_phone ON message_logs(tenant_id, phone);
+  `);
+
+  seedDefaultTenantAndServices(db);
 
   dbInstance = db;
   return dbInstance;
@@ -386,6 +698,345 @@ export function initDb() {
 
 function getDb() {
   return dbInstance || initDb();
+}
+
+export function maskSecretKey(rawKey) {
+  const s = String(rawKey || '').trim();
+  if (!s) return '';
+  if (s.length <= 10) return '****';
+  return `${s.slice(0, 6)}...${s.slice(-4)}`;
+}
+
+function hydrateTenant(row) {
+  if (!row) return null;
+  const todayIst = getTodayIstDateLocal();
+  const expiry = String(row.expiry_date || todayIst);
+  const isExpired = expiry < todayIst;
+  const isSuspended = String(row.status || 'active').toLowerCase() === 'suspended';
+  return {
+    id: row.id,
+    business_name: row.business_name,
+    owner_name: row.owner_name,
+    username: row.username,
+    password_hash: row.password_hash,
+    owner_phone: row.owner_phone,
+    office_phones: row.office_phones,
+    office_address: row.office_address || '',
+    office_hours: row.office_hours || 'सकाळी १०:०० ते संध्याकाळी ८:००',
+    plan_name: row.plan_name || 'Starter',
+    status: row.status || 'active',
+    expiry_date: expiry,
+    is_expired: isExpired,
+    is_locked: isSuspended || isExpired,
+    monthly_ai_limit: Number(row.monthly_ai_limit ?? 600),
+    ai_calls_used: Number(row.ai_calls_used ?? 0),
+    usage_month: row.usage_month || getCurrentIstMonthLocal(),
+    quota_80_alert_sent: Boolean(row.quota_80_alert_sent),
+    api_mode: row.api_mode === 'byok' ? 'byok' : 'managed',
+    byok_gemini_key: row.byok_gemini_key || '',
+    storage_mode: row.storage_mode === 'abhimex_crm' ? 'abhimex_crm' : 'standalone_excel',
+    crm_db_path: row.crm_db_path || '',
+    qr_image_path: row.qr_image_path || '',
+    upi_id: row.upi_id || '',
+    created_at: row.created_at
+  };
+}
+
+export function sanitizeTenantForUi(tenant) {
+  if (!tenant) return null;
+  const { password_hash, byok_gemini_key, ...rest } = tenant;
+  return {
+    ...rest,
+    has_byok_key: Boolean(byok_gemini_key && String(byok_gemini_key).trim()),
+    byok_gemini_key_masked: maskSecretKey(byok_gemini_key)
+  };
+}
+
+export function getTenantById(tenantId = DEFAULT_TENANT_ID) {
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM tenants WHERE id = ?').get(String(tenantId || DEFAULT_TENANT_ID));
+  return hydrateTenant(row);
+}
+
+export function getTenantByUsername(username) {
+  const clean = String(username || '').trim();
+  if (!clean) return null;
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM tenants WHERE LOWER(username) = LOWER(?)').get(clean);
+  return hydrateTenant(row);
+}
+
+export function listTenants() {
+  const db = getDb();
+  return db
+    .prepare("SELECT * FROM tenants ORDER BY CASE WHEN id = 'abhimex_default' THEN 0 ELSE 1 END, created_at DESC")
+    .all()
+    .map(hydrateTenant);
+}
+
+export function verifyTenantPassword(tenant, plainPassword) {
+  if (!tenant?.password_hash) return false;
+  return verifyPasswordHash(plainPassword, tenant.password_hash);
+}
+
+function addDaysIstDate(baseDateStr, daysToAdd) {
+  const clean = /^\d{4}-\d{2}-\d{2}$/.test(String(baseDateStr || ''))
+    ? String(baseDateStr)
+    : getTodayIstDateLocal();
+  const [y, m, d] = clean.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + Number(daysToAdd || 0)));
+  return dt.toISOString().slice(0, 10);
+}
+
+export function createTenant(data = {}) {
+  const db = getDb();
+  const business_name = String(data.business_name || '').trim();
+  const owner_name = String(data.owner_name || '').trim();
+  const username = String(data.username || '').trim().toLowerCase();
+  const password = String(data.password || '').trim();
+  const owner_phone = String(data.owner_phone || '').replace(/\D/g, '');
+  const office_phones = String(data.office_phones || owner_phone).trim();
+
+  if (!business_name) throw new Error('Business name is required');
+  if (!owner_name) throw new Error('Owner name is required');
+  if (!username) throw new Error('Username is required');
+  if (!password) throw new Error('Password is required');
+  if (!owner_phone) throw new Error('Owner phone is required');
+
+  const existingUser = db.prepare('SELECT id FROM tenants WHERE LOWER(username) = LOWER(?)').get(username);
+  if (existingUser) {
+    throw new Error(`Username "${username}" already exists`);
+  }
+
+  const tenantId =
+    data.id && /^[a-z0-9_]{3,40}$/.test(String(data.id))
+      ? String(data.id)
+      : `ten_${crypto.randomBytes(4).toString('hex')}`;
+  const ts = nowIso();
+  const todayIst = getTodayIstDateLocal();
+  const expiry_date = /^\d{4}-\d{2}-\d{2}$/.test(String(data.expiry_date || '').trim())
+    ? String(data.expiry_date).trim()
+    : addDaysIstDate(todayIst, 30);
+  const usage_month = getCurrentIstMonthLocal();
+  const storage_mode = data.storage_mode === 'abhimex_crm' ? 'abhimex_crm' : 'standalone_excel';
+  const api_mode = data.api_mode === 'byok' ? 'byok' : 'managed';
+  const byok_gemini_key = String(data.byok_gemini_key || '').trim();
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`
+      INSERT INTO tenants (
+        id, business_name, owner_name, username, password_hash,
+        owner_phone, office_phones, office_address, office_hours,
+        plan_name, status, expiry_date, monthly_ai_limit, ai_calls_used,
+        usage_month, quota_80_alert_sent, api_mode, byok_gemini_key,
+        storage_mode, crm_db_path, qr_image_path, upi_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      tenantId,
+      business_name,
+      owner_name,
+      username,
+      hashPassword(password),
+      owner_phone,
+      office_phones || owner_phone,
+      String(data.office_address || '').trim(),
+      String(data.office_hours || 'सकाळी १०:०० ते संध्याकाळी ८:००').trim(),
+      String(data.plan_name || 'Starter').trim(),
+      data.status === 'suspended' ? 'suspended' : 'active',
+      expiry_date,
+      Math.max(0, Number(data.monthly_ai_limit ?? 600)),
+      usage_month,
+      api_mode,
+      byok_gemini_key,
+      storage_mode,
+      String(data.crm_db_path || '').trim(),
+      String(data.qr_image_path || '').trim(),
+      String(data.upi_id || '').trim(),
+      ts
+    );
+
+    if (data.clone_default_services !== false) {
+      const insertSvc = db.prepare(`
+        INSERT OR IGNORE INTO services (
+          tenant_id, service_key, name, name_mr, fee, duration, required_docs_json, notes, is_active, show_in_menu, sort_order, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)
+      `);
+
+      const defaultServices = db
+        .prepare(
+          `SELECT * FROM services WHERE tenant_id = ? AND service_key IN (${CORE_8_SERVICE_KEYS.map(() => '?').join(', ')}) ORDER BY sort_order ASC, id ASC`
+        )
+        .all(DEFAULT_TENANT_ID, ...CORE_8_SERVICE_KEYS);
+
+      let sortIdx = 0;
+      for (const s of defaultServices) {
+        sortIdx += 1;
+        insertSvc.run(
+          tenantId,
+          s.service_key,
+          s.name,
+          s.name_mr || s.name,
+          Number(s.fee || 0),
+          s.duration || '7-10 working days',
+          s.required_docs_json || '[]',
+          s.notes || '',
+          sortIdx,
+          ts,
+          ts
+        );
+      }
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+
+  return getTenantById(tenantId);
+}
+
+export function updateTenant(tenantId, patch = {}) {
+  const db = getDb();
+  const current = getTenantById(tenantId);
+  if (!current) return null;
+
+  const updates = [];
+  const vals = [];
+
+  const directStringFields = [
+    'business_name',
+    'owner_name',
+    'owner_phone',
+    'office_phones',
+    'office_address',
+    'office_hours',
+    'plan_name',
+    'crm_db_path',
+    'qr_image_path',
+    'upi_id'
+  ];
+
+  for (const field of directStringFields) {
+    if (patch[field] !== undefined) {
+      updates.push(`${field} = ?`);
+      const val =
+        field === 'owner_phone'
+          ? String(patch[field] || '').replace(/\D/g, '')
+          : String(patch[field] ?? '').trim();
+      vals.push(val);
+    }
+  }
+
+  if (patch.status !== undefined) {
+    updates.push('status = ?');
+    vals.push(patch.status === 'suspended' ? 'suspended' : 'active');
+  }
+  if (patch.expiry_date !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(String(patch.expiry_date).trim())) {
+    updates.push('expiry_date = ?');
+    vals.push(String(patch.expiry_date).trim());
+  }
+  if (patch.monthly_ai_limit !== undefined) {
+    updates.push('monthly_ai_limit = ?');
+    vals.push(Math.max(0, Number(patch.monthly_ai_limit || 0)));
+  }
+  if (patch.ai_calls_used !== undefined) {
+    updates.push('ai_calls_used = ?');
+    vals.push(Math.max(0, Number(patch.ai_calls_used || 0)));
+  }
+  if (patch.quota_80_alert_sent !== undefined) {
+    updates.push('quota_80_alert_sent = ?');
+    vals.push(patch.quota_80_alert_sent ? 1 : 0);
+  }
+  if (patch.usage_month !== undefined) {
+    updates.push('usage_month = ?');
+    vals.push(String(patch.usage_month).trim());
+  }
+  if (patch.api_mode !== undefined) {
+    updates.push('api_mode = ?');
+    vals.push(patch.api_mode === 'byok' ? 'byok' : 'managed');
+  }
+  if (patch.byok_gemini_key !== undefined) {
+    const cleanKey = String(patch.byok_gemini_key || '').trim();
+    // Ignore masked sentinel if UI submits empty/placeholder unchanged unless explicitly cleared
+    if (cleanKey !== 'KEEP_EXISTING') {
+      updates.push('byok_gemini_key = ?');
+      vals.push(cleanKey);
+    }
+  }
+  if (patch.storage_mode !== undefined) {
+    updates.push('storage_mode = ?');
+    vals.push(patch.storage_mode === 'abhimex_crm' ? 'abhimex_crm' : 'standalone_excel');
+  }
+  if (patch.password && String(patch.password).trim()) {
+    updates.push('password_hash = ?');
+    vals.push(hashPassword(String(patch.password).trim()));
+  }
+
+  if (updates.length === 0) return current;
+
+  vals.push(current.id);
+  db.prepare(`UPDATE tenants SET ${updates.join(', ')} WHERE id = ?`).run(...vals);
+  return getTenantById(current.id);
+}
+
+export function extendTenantExpiry(tenantId, days = 30) {
+  const current = getTenantById(tenantId);
+  if (!current) return null;
+  const todayIst = getTodayIstDateLocal();
+  const baseDate = current.expiry_date >= todayIst ? current.expiry_date : todayIst;
+  const nextExpiry = addDaysIstDate(baseDate, Number(days || 30));
+  return updateTenant(current.id, { expiry_date: nextExpiry, status: 'active' });
+}
+
+export function checkAndRolloverTenantUsage(tenantId = DEFAULT_TENANT_ID) {
+  const db = getDb();
+  const current = getTenantById(tenantId);
+  if (!current) return null;
+  const currentMonth = getCurrentIstMonthLocal();
+  if (current.usage_month !== currentMonth) {
+    db.prepare(
+      'UPDATE tenants SET ai_calls_used = 0, quota_80_alert_sent = 0, usage_month = ? WHERE id = ?'
+    ).run(currentMonth, current.id);
+    return getTenantById(current.id);
+  }
+  return current;
+}
+
+export function incrementTenantAiUsage(tenantId = DEFAULT_TENANT_ID) {
+  const db = getDb();
+  checkAndRolloverTenantUsage(tenantId);
+  db.prepare('UPDATE tenants SET ai_calls_used = COALESCE(ai_calls_used, 0) + 1 WHERE id = ?').run(
+    String(tenantId || DEFAULT_TENANT_ID)
+  );
+  return getTenantById(tenantId);
+}
+
+export function markTenantQuota80AlertSent(tenantId = DEFAULT_TENANT_ID) {
+  const db = getDb();
+  db.prepare('UPDATE tenants SET quota_80_alert_sent = 1 WHERE id = ?').run(
+    String(tenantId || DEFAULT_TENANT_ID)
+  );
+  return getTenantById(tenantId);
+}
+
+export function getSaasDashboardStats() {
+  const tenants = listTenants();
+  const todayIst = getTodayIstDateLocal();
+  const currentMonth = getCurrentIstMonthLocal();
+  const totalTenants = tenants.length;
+  const activeTenants = tenants.filter((t) => t.status === 'active' && t.expiry_date >= todayIst).length;
+  const lockedTenants = totalTenants - activeTenants;
+  const totalAiCallsThisMonth = tenants.reduce(
+    (sum, t) => sum + (t.usage_month === currentMonth ? Number(t.ai_calls_used || 0) : 0),
+    0
+  );
+  return { totalTenants, activeTenants, lockedTenants, totalAiCallsThisMonth };
 }
 
 function hydrateService(row) {
@@ -410,54 +1061,58 @@ function hydrateService(row) {
 }
 
 /**
- * Returns services from SQLite (all or active-only).
+ * Returns services for a tenant from SQLite (all or active-only).
  */
-export function getServices({ includeInactive = false } = {}) {
+export function getServices({ includeInactive = false, tenantId = DEFAULT_TENANT_ID } = {}) {
   const db = getDb();
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
   const sql = includeInactive
-    ? 'SELECT * FROM services ORDER BY sort_order ASC, id ASC'
-    : 'SELECT * FROM services WHERE is_active = 1 ORDER BY sort_order ASC, id ASC';
-  return db.prepare(sql).all().map(hydrateService);
+    ? 'SELECT * FROM services WHERE tenant_id = ? ORDER BY sort_order ASC, id ASC'
+    : 'SELECT * FROM services WHERE tenant_id = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC';
+  return db.prepare(sql).all(tid).map(hydrateService);
 }
 
 /**
- * Returns ALL active services (for matching custom/typed queries under Other Service).
+ * Returns ALL active services for a tenant (for matching custom/typed queries under Other Service).
  */
-export function getAllActiveServices() {
-  return getServices({ includeInactive: false });
+export function getAllActiveServices(tenantId = DEFAULT_TENANT_ID) {
+  return getServices({ includeInactive: false, tenantId });
 }
 
 /**
- * Returns up to 9 active services selected to appear in the WhatsApp Option 1 menu.
+ * Returns up to 9 active services selected to appear in the WhatsApp Option 1 menu for a tenant.
  */
-export function getMenuServices() {
+export function getMenuServices(tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
   return db
     .prepare(
-      'SELECT * FROM services WHERE is_active = 1 AND show_in_menu = 1 ORDER BY sort_order ASC, id ASC LIMIT 9'
+      'SELECT * FROM services WHERE tenant_id = ? AND is_active = 1 AND show_in_menu = 1 ORDER BY sort_order ASC, id ASC LIMIT 9'
     )
-    .all()
+    .all(tid)
     .map(hydrateService);
 }
 
 /**
- * Finds a service by `service_key` or numeric `id`.
+ * Finds a service by `service_key` or numeric `id`, scoped strictly to `tenantId`.
  */
-export function getServiceByKey(idOrKey, { includeInactive = false } = {}) {
+export function getServiceByKey(idOrKey, { includeInactive = false, tenantId = DEFAULT_TENANT_ID } = {}) {
   if (idOrKey === null || idOrKey === undefined || idOrKey === '') return null;
   const db = getDb();
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
   const activeClause = includeInactive ? '' : ' AND is_active = 1';
   const asNum = Number(idOrKey);
   const row = Number.isInteger(asNum) && String(idOrKey).trim() === String(asNum)
-    ? db.prepare(`SELECT * FROM services WHERE id = ?${activeClause}`).get(asNum)
-    : db.prepare(`SELECT * FROM services WHERE service_key = ?${activeClause}`).get(String(idOrKey));
+    ? db.prepare(`SELECT * FROM services WHERE id = ? AND tenant_id = ?${activeClause}`).get(asNum, tid)
+    : db.prepare(`SELECT * FROM services WHERE service_key = ? AND tenant_id = ?${activeClause}`).get(String(idOrKey), tid);
   return hydrateService(row);
 }
 
 /**
- * Creates a new service in SQLite.
+ * Creates a new service in SQLite for a tenant.
  */
 export function createService({
+  tenant_id = DEFAULT_TENANT_ID,
   service_key,
   name,
   name_mr,
@@ -470,11 +1125,12 @@ export function createService({
   sort_order = 0
 }) {
   const db = getDb();
+  const tid = String(tenant_id || DEFAULT_TENANT_ID);
   const cleanName = String(name || '').trim();
   if (!cleanName) throw new Error('Service name is required');
 
   const key = slugifyKey(service_key || cleanName);
-  const existing = db.prepare('SELECT id FROM services WHERE service_key = ?').get(key);
+  const existing = db.prepare('SELECT id FROM services WHERE tenant_id = ? AND service_key = ?').get(tid, key);
   if (existing) {
     throw new Error(`Service key "${key}" already exists`);
   }
@@ -483,7 +1139,9 @@ export function createService({
   let menuFlag = activeFlag && show_in_menu ? 1 : 0;
   if (menuFlag) {
     const currentMenuCount = Number(
-      db.prepare('SELECT COUNT(*) AS cnt FROM services WHERE is_active = 1 AND show_in_menu = 1').get().cnt
+      db
+        .prepare('SELECT COUNT(*) AS cnt FROM services WHERE tenant_id = ? AND is_active = 1 AND show_in_menu = 1')
+        .get(tid).cnt
     );
     if (currentMenuCount >= 9) {
       throw new Error('Maximum 9 services can be shown in the WhatsApp menu. Uncheck one first.');
@@ -494,9 +1152,10 @@ export function createService({
   const ts = nowIso();
   const info = db.prepare(`
     INSERT INTO services (
-      service_key, name, name_mr, fee, duration, required_docs_json, notes, is_active, show_in_menu, sort_order, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      tenant_id, service_key, name, name_mr, fee, duration, required_docs_json, notes, is_active, show_in_menu, sort_order, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
+    tid,
     key,
     cleanName,
     String(name_mr || cleanName).trim(),
@@ -511,16 +1170,17 @@ export function createService({
     ts
   );
 
-  return getServiceByKey(Number(info.lastInsertRowid), { includeInactive: true });
+  return getServiceByKey(Number(info.lastInsertRowid), { includeInactive: true, tenantId: tid });
 }
 
 /**
- * Updates an existing service by numeric ID or `service_key`.
+ * Updates an existing service by numeric ID or `service_key` within a tenant.
  * Setting `is_active = false` automatically clears `show_in_menu = 0`.
  */
-export function updateService(idOrKey, patch = {}) {
+export function updateService(idOrKey, patch = {}, tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
-  const current = getServiceByKey(idOrKey, { includeInactive: true });
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const current = getServiceByKey(idOrKey, { includeInactive: true, tenantId: tid });
   if (!current) return null;
 
   const name = patch.name !== undefined ? String(patch.name).trim() : current.name;
@@ -536,7 +1196,9 @@ export function updateService(idOrKey, patch = {}) {
     show_in_menu = 0;
   } else if (show_in_menu === 1 && !current.show_in_menu) {
     const otherMenuCount = Number(
-      db.prepare('SELECT COUNT(*) AS cnt FROM services WHERE is_active = 1 AND show_in_menu = 1 AND id != ?').get(current.id).cnt
+      db
+        .prepare('SELECT COUNT(*) AS cnt FROM services WHERE tenant_id = ? AND is_active = 1 AND show_in_menu = 1 AND id != ?')
+        .get(tid, current.id).cnt
     );
     if (otherMenuCount >= 9) {
       throw new Error('Maximum 9 services can be shown in the WhatsApp menu. Uncheck one first.');
@@ -578,7 +1240,7 @@ export function updateService(idOrKey, patch = {}) {
         show_in_menu = ?,
         sort_order = ?,
         updated_at = ?
-    WHERE id = ?
+    WHERE id = ? AND tenant_id = ?
   `).run(
     name,
     name_mr || name,
@@ -590,39 +1252,46 @@ export function updateService(idOrKey, patch = {}) {
     show_in_menu,
     sort_order,
     nowIso(),
-    current.id
+    current.id,
+    tid
   );
 
-  return getServiceByKey(current.id, { includeInactive: true });
+  return getServiceByKey(current.id, { includeInactive: true, tenantId: tid });
 }
 
 /**
  * Toggles active/inactive status of a service (automatically clears show_in_menu when disabled).
  */
-export function toggleServiceActive(idOrKey) {
-  const current = getServiceByKey(idOrKey, { includeInactive: true });
+export function toggleServiceActive(idOrKey, tenantId = DEFAULT_TENANT_ID) {
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const current = getServiceByKey(idOrKey, { includeInactive: true, tenantId: tid });
   if (!current) return null;
   const nextActive = !current.is_active;
-  return updateService(current.id, {
-    is_active: nextActive,
-    ...(nextActive ? {} : { show_in_menu: false })
-  });
+  return updateService(
+    current.id,
+    {
+      is_active: nextActive,
+      ...(nextActive ? {} : { show_in_menu: false })
+    },
+    tid
+  );
 }
 
 /**
  * Toggles whether an active service appears in the WhatsApp Top-9 menu (enforces max 9 active services).
  */
-export function toggleServiceMenu(idOrKey) {
-  const current = getServiceByKey(idOrKey, { includeInactive: true });
+export function toggleServiceMenu(idOrKey, tenantId = DEFAULT_TENANT_ID) {
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const current = getServiceByKey(idOrKey, { includeInactive: true, tenantId: tid });
   if (!current) return null;
 
   if (!current.show_in_menu) {
     if (!current.is_active) {
       throw new Error('Cannot add an inactive service to the WhatsApp menu. Enable the service first.');
     }
-    return updateService(current.id, { show_in_menu: true });
+    return updateService(current.id, { show_in_menu: true }, tid);
   }
-  return updateService(current.id, { show_in_menu: false });
+  return updateService(current.id, { show_in_menu: false }, tid);
 }
 
 function hydrateSession(row) {
@@ -633,6 +1302,7 @@ function hydrateSession(row) {
   const rawReq = safeJsonParse(row.required_docs_json, {});
   const docRules = normalizeDocRules(rawReq);
   return {
+    tenant_id: row.tenant_id || DEFAULT_TENANT_ID,
     phone: row.phone,
     customer_name: row.customer_name || null,
     preferred_lang: row.preferred_lang || 'mr',
@@ -648,6 +1318,7 @@ function hydrateSession(row) {
     collected_docs: safeJsonParse(row.collected_docs_json, []),
     extracted_data: safeJsonParse(row.extracted_data_json, {}),
     awaiting_staff_lookup: Boolean(row.awaiting_staff_lookup),
+    awaiting_status_lookup: Boolean(row.awaiting_status_lookup),
     menu_step: row.menu_step || 'NONE',
     menu_service_keys: safeJsonParse(row.menu_service_keys_json, []),
     last_message: row.last_message || null,
@@ -657,15 +1328,18 @@ function hydrateSession(row) {
 }
 
 /**
- * Fetches an existing session or creates a fresh IDLE one.
+ * Fetches an existing session or creates a fresh IDLE one scoped by tenantId.
  */
-export function getOrCreateSession(phone, defaultName = null) {
+export function getOrCreateSession(phone, defaultName = null, tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
-  const existing = db.prepare('SELECT * FROM customer_sessions WHERE phone = ?').get(phone);
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const existing = db
+    .prepare('SELECT * FROM customer_sessions WHERE tenant_id = ? AND phone = ?')
+    .get(tid, phone);
   if (existing) {
     if (defaultName && !existing.customer_name) {
-      db.prepare('UPDATE customer_sessions SET customer_name = ?, updated_at = ? WHERE phone = ?')
-        .run(defaultName, nowIso(), phone);
+      db.prepare('UPDATE customer_sessions SET customer_name = ?, updated_at = ? WHERE tenant_id = ? AND phone = ?')
+        .run(defaultName, nowIso(), tid, phone);
       existing.customer_name = defaultName;
     }
     return hydrateSession(existing);
@@ -674,22 +1348,25 @@ export function getOrCreateSession(phone, defaultName = null) {
   const ts = nowIso();
   db.prepare(`
     INSERT INTO customer_sessions (
-      phone, customer_name, preferred_lang, state, service_id, service_name,
+      tenant_id, phone, customer_name, preferred_lang, state, service_id, service_name,
       service_fee, base_fee, extra_fee, extra_reason,
       required_docs_json, collected_docs_json, extracted_data_json,
-      awaiting_staff_lookup, menu_step, last_message, created_at, updated_at
-    ) VALUES (?, ?, 'mr', 'IDLE', NULL, NULL, 0, 0, 0, NULL, '[]', '[]', '{}', 0, 'NONE', NULL, ?, ?)
-  `).run(phone, defaultName, ts, ts);
+      awaiting_staff_lookup, menu_step, menu_service_keys_json, last_message, created_at, updated_at
+    ) VALUES (?, ?, ?, 'mr', 'IDLE', NULL, NULL, 0, 0, 0, NULL, '[]', '[]', '{}', 0, 'NONE', '[]', NULL, ?, ?)
+  `).run(tid, phone, defaultName, ts, ts);
 
-  return hydrateSession(db.prepare('SELECT * FROM customer_sessions WHERE phone = ?').get(phone));
+  return hydrateSession(
+    db.prepare('SELECT * FROM customer_sessions WHERE tenant_id = ? AND phone = ?').get(tid, phone)
+  );
 }
 
 /**
  * Partially updates a customer session, keeping `service_fee = base_fee + extra_fee` in sync.
  */
-export function updateSession(phone, patch = {}) {
+export function updateSession(phone, patch = {}, tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
-  const current = getOrCreateSession(phone);
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const current = getOrCreateSession(phone, null, tid);
 
   const normalizedPatch = { ...patch };
   const hasBaseOrExtra =
@@ -759,21 +1436,27 @@ export function updateSession(phone, patch = {}) {
     fields.push('awaiting_staff_lookup = ?');
     values.push(normalizedPatch.awaiting_staff_lookup ? 1 : 0);
   }
+  if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'awaiting_status_lookup')) {
+    fields.push('awaiting_status_lookup = ?');
+    values.push(normalizedPatch.awaiting_status_lookup ? 1 : 0);
+  }
 
   fields.push('updated_at = ?');
   values.push(nowIso());
+  values.push(tid);
   values.push(phone);
 
-  db.prepare(`UPDATE customer_sessions SET ${fields.join(', ')} WHERE phone = ?`).run(...values);
-  return getOrCreateSession(phone);
+  db.prepare(`UPDATE customer_sessions SET ${fields.join(', ')} WHERE tenant_id = ? AND phone = ?`).run(...values);
+  return getOrCreateSession(phone, null, tid);
 }
 
 /**
  * Resets a customer's active session back to IDLE so they can start a new enquiry.
  */
-export function resetSession(phone) {
+export function resetSession(phone, tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
-  getOrCreateSession(phone);
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  getOrCreateSession(phone, null, tid);
   const ts = nowIso();
   db.prepare(`
     UPDATE customer_sessions
@@ -788,12 +1471,13 @@ export function resetSession(phone) {
         collected_docs_json = '[]',
         extracted_data_json = '{}',
         awaiting_staff_lookup = 0,
+        awaiting_status_lookup = 0,
         menu_step = 'NONE',
         menu_service_keys_json = '[]',
         updated_at = ?
-    WHERE phone = ?
-  `).run(ts, phone);
-  return getOrCreateSession(phone);
+    WHERE tenant_id = ? AND phone = ?
+  `).run(ts, tid, phone);
+  return getOrCreateSession(phone, null, tid);
 }
 
 /**
@@ -801,14 +1485,16 @@ export function resetSession(phone) {
  */
 export function addCollectedDocument(doc) {
   const db = getDb();
+  const tid = String(doc.tenant_id || DEFAULT_TENANT_ID);
   const ts = nowIso();
   const info = db.prepare(`
     INSERT INTO collected_documents (
-      order_id, phone, service_id, doc_key, detected_doc_type,
+      tenant_id, order_id, phone, service_id, doc_key, detected_doc_type,
       file_name, file_path, mime_type, is_clear, is_valid,
       rejection_reason, extracted_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
+    tid,
     doc.order_id || null,
     doc.phone,
     doc.service_id || null,
@@ -827,14 +1513,15 @@ export function addCollectedDocument(doc) {
 }
 
 /**
- * Lists collected documents for a phone number.
+ * Lists collected documents for a phone number within a tenant.
  */
-export function getDocumentsByPhone(phone, onlyValid = false) {
+export function getDocumentsByPhone(phone, onlyValid = false, tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
   const sql = onlyValid
-    ? 'SELECT * FROM collected_documents WHERE phone = ? AND is_valid = 1 ORDER BY id DESC'
-    : 'SELECT * FROM collected_documents WHERE phone = ? ORDER BY id DESC';
-  return db.prepare(sql).all(phone).map((r) => ({
+    ? 'SELECT * FROM collected_documents WHERE tenant_id = ? AND phone = ? AND is_valid = 1 ORDER BY id DESC'
+    : 'SELECT * FROM collected_documents WHERE tenant_id = ? AND phone = ? ORDER BY id DESC';
+  return db.prepare(sql).all(tid, phone).map((r) => ({
     ...r,
     is_clear: Boolean(r.is_clear),
     is_valid: Boolean(r.is_valid),
@@ -843,34 +1530,42 @@ export function getDocumentsByPhone(phone, onlyValid = false) {
 }
 
 /**
- * Lists all collected documents across customers for the admin dashboard.
+ * Lists all collected documents for a tenant's admin dashboard.
  */
-export function getAllDocuments(limit = 150) {
+export function getAllDocuments(limit = 150, tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
-  return db.prepare('SELECT * FROM collected_documents ORDER BY id DESC LIMIT ?').all(limit).map((r) => ({
-    ...r,
-    is_clear: Boolean(r.is_clear),
-    is_valid: Boolean(r.is_valid),
-    extracted_data: safeJsonParse(r.extracted_json, {})
-  }));
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  return db
+    .prepare('SELECT * FROM collected_documents WHERE tenant_id = ? ORDER BY id DESC LIMIT ?')
+    .all(tid, limit)
+    .map((r) => ({
+      ...r,
+      is_clear: Boolean(r.is_clear),
+      is_valid: Boolean(r.is_valid),
+      extracted_data: safeJsonParse(r.extracted_json, {})
+    }));
 }
 
 /**
- * Checks whether a 12-digit UTR number has already been used in a confirmed order.
+ * Checks whether a 12-digit UTR number has already been used in a confirmed order for this tenant.
  */
-export function isUtrUsed(utrNumber) {
+export function isUtrUsed(utrNumber, tenantId = DEFAULT_TENANT_ID) {
   if (!utrNumber) return null;
   const db = getDb();
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
   const normalized = String(utrNumber).trim().toUpperCase();
-  const row = db.prepare('SELECT order_id, created_at FROM crm_orders WHERE UPPER(utr_number) = ?').get(normalized);
+  const row = db
+    .prepare('SELECT order_id, created_at FROM crm_orders WHERE tenant_id = ? AND UPPER(utr_number) = ?')
+    .get(tid, normalized);
   return row ? { ...row } : null;
 }
 
 /**
- * Atomically creates a confirmed CRM order, links verified session documents,
- * and resets the active customer session for future enquiries.
+ * Atomically creates a confirmed CRM order for a tenant, links verified session documents,
+ * resets the active customer session, and syncs to external CRM DB if tenant.storage_mode === 'abhimex_crm'.
  */
 export function createCrmOrder({
+  tenant_id = DEFAULT_TENANT_ID,
   customer_name,
   phone,
   service_id,
@@ -886,6 +1581,7 @@ export function createCrmOrder({
   docs_folder_path
 }) {
   const db = getDb();
+  const tid = String(tenant_id || DEFAULT_TENANT_ID);
   const normalizedUtr = String(utr_number).trim().toUpperCase();
   const ts = nowIso();
   const datePart = ts.slice(0, 10).replace(/-/g, '');
@@ -900,7 +1596,9 @@ export function createCrmOrder({
   db.exec('BEGIN IMMEDIATE');
   let order;
   try {
-    const existing = db.prepare('SELECT order_id FROM crm_orders WHERE UPPER(utr_number) = ?').get(normalizedUtr);
+    const existing = db
+      .prepare('SELECT order_id FROM crm_orders WHERE tenant_id = ? AND UPPER(utr_number) = ?')
+      .get(tid, normalizedUtr);
     if (existing) {
       const err = new Error(`Duplicate UTR detected: ${normalizedUtr}`);
       err.code = 'DUPLICATE_UTR';
@@ -910,11 +1608,12 @@ export function createCrmOrder({
 
     db.prepare(`
       INSERT INTO crm_orders (
-        order_id, customer_name, phone, service_id, service_name,
+        tenant_id, order_id, customer_name, phone, service_id, service_name,
         amount, utr_number, payment_app, extracted_json, docs_folder_path,
         status, remarks, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Paid - Ready for Form', '', ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Paid - Ready for Form', '', ?, ?)
     `).run(
+      tid,
       orderId,
       customer_name || 'WhatsApp Customer',
       phone,
@@ -932,8 +1631,8 @@ export function createCrmOrder({
     db.prepare(`
       UPDATE collected_documents
       SET order_id = ?
-      WHERE phone = ? AND order_id IS NULL AND is_valid = 1
-    `).run(orderId, phone);
+      WHERE tenant_id = ? AND phone = ? AND order_id IS NULL AND is_valid = 1
+    `).run(orderId, tid, phone);
 
     db.prepare(`
       UPDATE customer_sessions
@@ -947,10 +1646,13 @@ export function createCrmOrder({
           required_docs_json = '[]',
           collected_docs_json = '[]',
           extracted_data_json = '{}',
+          awaiting_staff_lookup = 0,
+          awaiting_status_lookup = 0,
           menu_step = 'NONE',
+          menu_service_keys_json = '[]',
           updated_at = ?
-      WHERE phone = ?
-    `).run(ts, phone);
+      WHERE tenant_id = ? AND phone = ?
+    `).run(ts, tid, phone);
 
     order = db.prepare('SELECT * FROM crm_orders WHERE order_id = ?').get(orderId);
     db.exec('COMMIT');
@@ -963,20 +1665,25 @@ export function createCrmOrder({
     throw err;
   }
 
-  // Two-way sync to main Abhimex CRM SQLite DB if configured and present on disk
-  const mainSync = syncOrderToMainCrm({
-    orderId,
-    customer_name,
-    phone,
-    service_name,
-    base_fee: resolvedBaseFee,
-    extra_fee: resolvedExtraFee,
-    extra_reason,
-    total_fee: totalFee,
-    paid_amount: verifiedPaid,
-    utr_number: normalizedUtr,
-    ts
-  });
+  // Two-way sync ONLY if this tenant is configured for abhimex_crm storage_mode
+  const tenant = getTenantById(tid);
+  let mainSync = null;
+  if (tenant?.storage_mode === 'abhimex_crm') {
+    mainSync = syncOrderToMainCrm({
+      crmPathOverride: tenant.crm_db_path,
+      orderId,
+      customer_name,
+      phone,
+      service_name,
+      base_fee: resolvedBaseFee,
+      extra_fee: resolvedExtraFee,
+      extra_reason,
+      total_fee: totalFee,
+      paid_amount: verifiedPaid,
+      utr_number: normalizedUtr,
+      ts
+    });
+  }
 
   return {
     ...order,
@@ -987,23 +1694,24 @@ export function createCrmOrder({
 }
 
 /**
- * Updates CRM order status and optional admin remarks, returning the updated order.
+ * Updates CRM order status and optional admin remarks within a tenant, returning the updated order.
  */
-export function updateOrderStatus(orderId, status, remarks = undefined) {
+export function updateOrderStatus(orderId, status, remarks = undefined, tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
   const ts = nowIso();
   let info;
   if (remarks !== undefined) {
     info = db
-      .prepare('UPDATE crm_orders SET status = ?, remarks = ?, updated_at = ? WHERE order_id = ?')
-      .run(String(status), String(remarks), ts, orderId);
+      .prepare('UPDATE crm_orders SET status = ?, remarks = ?, updated_at = ? WHERE order_id = ? AND tenant_id = ?')
+      .run(String(status), String(remarks), ts, orderId, tid);
   } else {
     info = db
-      .prepare('UPDATE crm_orders SET status = ?, updated_at = ? WHERE order_id = ?')
-      .run(String(status), ts, orderId);
+      .prepare('UPDATE crm_orders SET status = ?, updated_at = ? WHERE order_id = ? AND tenant_id = ?')
+      .run(String(status), ts, orderId, tid);
   }
   if (info.changes === 0) return null;
-  const row = db.prepare('SELECT * FROM crm_orders WHERE order_id = ?').get(orderId);
+  const row = db.prepare('SELECT * FROM crm_orders WHERE order_id = ? AND tenant_id = ?').get(orderId, tid);
   return row
     ? {
         ...row,
@@ -1115,15 +1823,16 @@ async function getMysqlPool() {
   return mysqlPoolCache;
 }
 
-function queryLocalOrdersByPhoneOrQuery(query, fallbackPhone = null) {
+function queryLocalOrdersByPhoneOrQuery(query, fallbackPhone = null, tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
   const cleanQuery = String(query || '').trim();
 
   if (cleanQuery) {
     // 1. Exact Order / Application ID match
     const byOrderId = db
-      .prepare('SELECT * FROM crm_orders WHERE UPPER(order_id) = ? ORDER BY id DESC LIMIT 10')
-      .all(cleanQuery.toUpperCase());
+      .prepare('SELECT * FROM crm_orders WHERE tenant_id = ? AND UPPER(order_id) = ? ORDER BY id DESC LIMIT 10')
+      .all(tid, cleanQuery.toUpperCase());
     if (byOrderId.length > 0) {
       return byOrderId.map((r) => normalizeCrmRecord(r));
     }
@@ -1132,8 +1841,8 @@ function queryLocalOrdersByPhoneOrQuery(query, fallbackPhone = null) {
     const query10 = last10Digits(cleanQuery);
     if (query10.length === 10) {
       const candidates = db
-        .prepare('SELECT * FROM crm_orders WHERE phone LIKE ? ORDER BY id DESC LIMIT 25')
-        .all(`%${query10}`);
+        .prepare('SELECT * FROM crm_orders WHERE tenant_id = ? AND phone LIKE ? ORDER BY id DESC LIMIT 25')
+        .all(tid, `%${query10}`);
       const matched = candidates.filter((r) => last10Digits(r.phone) === query10);
       if (matched.length > 0) {
         return matched.map((r) => normalizeCrmRecord(r));
@@ -1145,9 +1854,9 @@ function queryLocalOrdersByPhoneOrQuery(query, fallbackPhone = null) {
       const likeTerm = `%${cleanQuery.toLowerCase()}%`;
       const byNameOrPartialId = db
         .prepare(
-          'SELECT * FROM crm_orders WHERE LOWER(customer_name) LIKE ? OR LOWER(order_id) LIKE ? ORDER BY id DESC LIMIT 10'
+          'SELECT * FROM crm_orders WHERE tenant_id = ? AND (LOWER(customer_name) LIKE ? OR LOWER(order_id) LIKE ?) ORDER BY id DESC LIMIT 10'
         )
-        .all(likeTerm, likeTerm);
+        .all(tid, likeTerm, likeTerm);
       if (byNameOrPartialId.length > 0) {
         return byNameOrPartialId.map((r) => normalizeCrmRecord(r));
       }
@@ -1160,8 +1869,8 @@ function queryLocalOrdersByPhoneOrQuery(query, fallbackPhone = null) {
   const sender10 = last10Digits(fallbackPhone);
   if (sender10.length === 10) {
     const candidates = db
-      .prepare('SELECT * FROM crm_orders WHERE phone LIKE ? ORDER BY id DESC LIMIT 25')
-      .all(`%${sender10}`);
+      .prepare('SELECT * FROM crm_orders WHERE tenant_id = ? AND phone LIKE ? ORDER BY id DESC LIMIT 25')
+      .all(tid, `%${sender10}`);
     return candidates
       .filter((r) => last10Digits(r.phone) === sender10)
       .map((r) => normalizeCrmRecord(r));
@@ -1183,20 +1892,12 @@ function parseServicesDisplay(serviceStr, servicesJsonRaw) {
   return base || 'Service';
 }
 
-function getTodayIstDateLocal() {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Kolkata',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).format(new Date());
-}
-
 /**
  * Inserts a confirmed WhatsApp order into the main Abhimex CRM SQLite `entries` table
- * and increments `shop_settings.next_receipt_no` atomically when ABHIMEX_CRM_DB_PATH exists.
+ * and increments `shop_settings.next_receipt_no` atomically when configured CRM DB path exists.
  */
 function syncOrderToMainCrm({
+  crmPathOverride,
   orderId,
   customer_name,
   phone,
@@ -1209,7 +1910,7 @@ function syncOrderToMainCrm({
   utr_number,
   ts
 }) {
-  const crmPath = process.env.ABHIMEX_CRM_DB_PATH?.trim();
+  const crmPath = String(crmPathOverride || process.env.ABHIMEX_CRM_DB_PATH || '').trim();
   if (!crmPath || !fs.existsSync(crmPath)) {
     return null;
   }
@@ -1339,13 +2040,19 @@ function syncOrderToMainCrm({
  * and merges/falls back to local `crm_orders`.
  * Matches 10-digit mobile, receipt_no, portal token, or partial customer name.
  */
-export function queryMainCrmEntries(searchQuery) {
+export function queryMainCrmEntries(searchQuery, tenantId = DEFAULT_TENANT_ID) {
   const cleanQuery = String(searchQuery || '').trim();
   if (!cleanQuery) return [];
 
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const tenant = getTenantById(tid);
+  const useMainCrm = tenant ? tenant.storage_mode === 'abhimex_crm' : tid === DEFAULT_TENANT_ID;
+  const crmPath = useMainCrm
+    ? String(tenant?.crm_db_path || (tid === DEFAULT_TENANT_ID ? process.env.ABHIMEX_CRM_DB_PATH || '' : '')).trim()
+    : '';
+
   const noHash = cleanQuery.replace(/^#/, '').trim();
   const digits10 = last10Digits(cleanQuery);
-  const crmPath = process.env.ABHIMEX_CRM_DB_PATH?.trim();
 
   let mainRows = [];
   if (crmPath && fs.existsSync(crmPath)) {
@@ -1439,8 +2146,8 @@ export function queryMainCrmEntries(searchQuery) {
     }
   }
 
-  // Merge/fallback with local bot `crm_orders`
-  const localRows = queryLocalOrdersByPhoneOrQuery(cleanQuery, null).map((r) => ({
+  // Merge/fallback with local bot `crm_orders` for this tenant only
+  const localRows = queryLocalOrdersByPhoneOrQuery(cleanQuery, null, tid).map((r) => ({
     ...r,
     source: 'local_bot',
     receipt_no: r.order_id,
@@ -1463,14 +2170,17 @@ export function queryMainCrmEntries(searchQuery) {
  * Queries orders from Main CRM SQLite (if ABHIMEX_CRM_DB_PATH exists), external MySQL/API (if configured),
  * or local SQLite `crm_orders`.
  */
-export async function getOrdersByPhoneOrQuery(query, fallbackPhone = null) {
+export async function getOrdersByPhoneOrQuery(query, fallbackPhone = null, tenantId = DEFAULT_TENANT_ID) {
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const tenant = getTenantById(tid);
   const mode = (process.env.CRM_LOOKUP_MODE || 'local').trim().toLowerCase();
   const effectiveQuery = String(query || '').trim() || (fallbackPhone ? last10Digits(fallbackPhone) : '');
   if (!effectiveQuery) return [];
 
-  if (mode === 'local' || (process.env.ABHIMEX_CRM_DB_PATH && fs.existsSync(process.env.ABHIMEX_CRM_DB_PATH.trim()))) {
-    const crmResults = queryMainCrmEntries(effectiveQuery);
-    if (crmResults.length > 0 || mode === 'local') {
+  // Standalone SaaS tenants always query their own isolated crm_orders (or abhimex_crm if explicitly enabled)
+  if (tid !== DEFAULT_TENANT_ID || mode === 'local' || (tenant?.storage_mode === 'abhimex_crm' && tenant?.crm_db_path && fs.existsSync(tenant.crm_db_path))) {
+    const crmResults = queryMainCrmEntries(effectiveQuery, tid);
+    if (crmResults.length > 0 || mode === 'local' || tid !== DEFAULT_TENANT_ID) {
       return crmResults;
     }
   }
@@ -1548,60 +2258,88 @@ export async function getOrdersByPhoneOrQuery(query, fallbackPhone = null) {
     }
   }
 
-  return queryMainCrmEntries(effectiveQuery);
+  return queryMainCrmEntries(effectiveQuery, tid);
 }
 
 /**
  * Backward-compatible alias for `getOrdersByPhoneOrQuery`.
  */
-export async function getOrdersByPhoneOrOrderId(phone, orderId = null) {
-  return getOrdersByPhoneOrQuery(orderId || '', orderId ? null : phone);
+export async function getOrdersByPhoneOrOrderId(phone, orderId = null, tenantId = DEFAULT_TENANT_ID) {
+  return getOrdersByPhoneOrQuery(orderId || '', orderId ? null : phone, tenantId);
 }
 
 /**
- * Fetches CRM orders for dashboard display.
+ * Fetches CRM orders for dashboard display scoped to `tenantId`.
  */
-export function getCrmOrders(limit = 100) {
+export function getCrmOrders(limit = 100, tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
-  return db.prepare('SELECT * FROM crm_orders ORDER BY id DESC LIMIT ?').all(limit).map((r) => ({
-    ...r,
-    remarks: r.remarks || '',
-    extracted_data: safeJsonParse(r.extracted_json, {})
-  }));
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  return db
+    .prepare('SELECT * FROM crm_orders WHERE tenant_id = ? ORDER BY id DESC LIMIT ?')
+    .all(tid, limit)
+    .map((r) => ({
+      ...r,
+      remarks: r.remarks || '',
+      extracted_data: safeJsonParse(r.extracted_json, {})
+    }));
 }
 
 /**
- * Lists all active/past customer sessions.
+ * Lists all active/past customer sessions scoped to `tenantId`.
  */
-export function getAllSessions() {
+export function getAllSessions(tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
-  return db.prepare('SELECT * FROM customer_sessions ORDER BY updated_at DESC').all().map(hydrateSession);
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  return db
+    .prepare('SELECT * FROM customer_sessions WHERE tenant_id = ? ORDER BY updated_at DESC')
+    .all(tid)
+    .map(hydrateSession);
 }
 
 /**
  * Logs incoming/outgoing messages for operational audit.
  */
-export function logMessage(phone, direction, messageType, content) {
+export function logMessage(phone, direction, messageType, content, tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
   db.prepare(`
-    INSERT INTO message_logs (phone, direction, message_type, content, created_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(phone, direction, messageType, content ? String(content).slice(0, 2000) : '', nowIso());
+    INSERT INTO message_logs (tenant_id, phone, direction, message_type, content, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(tid, phone, direction, messageType, content ? String(content).slice(0, 2000) : '', nowIso());
 }
 
-export function getBotMeta(key) {
+export function getRecentMessageLogs(phone, tenantId = DEFAULT_TENANT_ID, limit = 6) {
+  if (!phone) return [];
   const db = getDb();
-  const row = db.prepare('SELECT value FROM bot_metadata WHERE key = ?').get(String(key));
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  return db
+    .prepare(
+      `SELECT direction, message_type, content, created_at
+       FROM message_logs
+       WHERE tenant_id = ? AND phone = ? AND message_type = 'text'
+       ORDER BY id DESC LIMIT ?`
+    )
+    .all(tid, phone, limit)
+    .reverse();
+}
+
+export function getBotMeta(key, tenantId = DEFAULT_TENANT_ID) {
+  const db = getDb();
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const row = db
+    .prepare('SELECT value FROM bot_metadata WHERE tenant_id = ? AND key = ?')
+    .get(tid, String(key));
   return row ? row.value : null;
 }
 
-export function setBotMeta(key, value) {
+export function setBotMeta(key, value, tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
   db.prepare(`
-    INSERT INTO bot_metadata (key, value, updated_at)
-    VALUES (?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-  `).run(String(key), String(value ?? ''), nowIso());
+    INSERT INTO bot_metadata (tenant_id, key, value, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(tenant_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `).run(tid, String(key), String(value ?? ''), nowIso());
 }
 
 function toIstDateString(isoStr) {
@@ -1617,15 +2355,19 @@ function toIstDateString(isoStr) {
 }
 
 /**
- * Generates an Excel (.xlsx) report for the specified IST date (`YYYY-MM-DD`)
- * from `ABHIMEX_CRM_DB_PATH` (`entries`) merged with local `crm_orders`.
+ * Generates an Excel (.xlsx) report for the specified IST date (`YYYY-MM-DD`) and `tenantId`.
  */
-export function generateDailyOrdersExcel(dateStr = getTodayIstDateLocal()) {
+export function generateDailyOrdersExcel(dateStr = getTodayIstDateLocal(), tenantId = DEFAULT_TENANT_ID) {
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const tenant = getTenantById(tid);
   const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || '').trim())
     ? String(dateStr).trim()
     : getTodayIstDateLocal();
 
-  const crmPath = process.env.ABHIMEX_CRM_DB_PATH?.trim();
+  const useMainCrm = tenant ? tenant.storage_mode === 'abhimex_crm' : tid === DEFAULT_TENANT_ID;
+  const crmPath = useMainCrm
+    ? String(tenant?.crm_db_path || (tid === DEFAULT_TENANT_ID ? process.env.ABHIMEX_CRM_DB_PATH || '' : '')).trim()
+    : '';
   const mainRows = [];
 
   if (crmPath && fs.existsSync(crmPath)) {
@@ -1675,9 +2417,9 @@ export function generateDailyOrdersExcel(dateStr = getTodayIstDateLocal()) {
     }
   }
 
-  // Merge local crm_orders for targetDate (deduplicated against main CRM notes)
+  // Merge local crm_orders for targetDate & tenant (deduplicated against main CRM notes)
   const db = getDb();
-  const localAll = db.prepare('SELECT * FROM crm_orders ORDER BY id ASC').all();
+  const localAll = db.prepare('SELECT * FROM crm_orders WHERE tenant_id = ? ORDER BY id ASC').all(tid);
   const mainNotesConcat = mainRows.map((m) => m.notes).join('\n');
 
   const localRows = [];
@@ -1755,9 +2497,9 @@ export function generateDailyOrdersExcel(dateStr = getTodayIstDateLocal()) {
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Daily Orders');
 
-  const exportsDir = path.resolve(process.env.EXPORTS_DIR || './exports');
+  const exportsDir = path.resolve(process.env.EXPORTS_DIR || './exports', tid);
   fs.mkdirSync(exportsDir, { recursive: true });
-  const fileName = `Abhimex_Bot_Report_${targetDate}.xlsx`;
+  const fileName = `Report_${targetDate}.xlsx`;
   const filePath = path.join(exportsDir, fileName);
   XLSX.writeFile(workbook, filePath);
 
@@ -1775,17 +2517,26 @@ export function generateDailyOrdersExcel(dateStr = getTodayIstDateLocal()) {
 }
 
 /**
- * Returns aggregate stats for the dashboard header.
+ * Returns aggregate stats for a tenant's dashboard header.
  */
-export function getDashboardStats() {
+export function getDashboardStats(tenantId = DEFAULT_TENANT_ID) {
   const db = getDb();
-  const totalOrders = Number(db.prepare('SELECT COUNT(*) AS count FROM crm_orders').get().count);
-  const totalRevenue = Number(db.prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM crm_orders').get().total);
+  const tid = String(tenantId || DEFAULT_TENANT_ID);
+  const totalOrders = Number(
+    db.prepare('SELECT COUNT(*) AS count FROM crm_orders WHERE tenant_id = ?').get(tid).count
+  );
+  const totalRevenue = Number(
+    db.prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM crm_orders WHERE tenant_id = ?').get(tid).total
+  );
   const activeSessions = Number(
-    db.prepare("SELECT COUNT(*) AS count FROM customer_sessions WHERE state != 'IDLE'").get().count
+    db
+      .prepare("SELECT COUNT(*) AS count FROM customer_sessions WHERE tenant_id = ? AND state != 'IDLE'")
+      .get(tid).count
   );
   const totalDocs = Number(
-    db.prepare('SELECT COUNT(*) AS count FROM collected_documents WHERE is_valid = 1').get().count
+    db
+      .prepare('SELECT COUNT(*) AS count FROM collected_documents WHERE tenant_id = ? AND is_valid = 1')
+      .get(tid).count
   );
   return { totalOrders, totalRevenue, activeSessions, totalDocs };
 }
